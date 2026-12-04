@@ -8,7 +8,7 @@ Photos + text prompts → Gaussian splat → per-object splats → live object t
 
 - [Dataset](https://github.com/trevorkw7/cis-5810-dataset)
 - [Tracking demo](https://youtu.be/dk4wqrAb-Zc)
-- Colab: [splat_to_train_pipeline](https://colab.research.google.com/github/trevorkw7/cis-5810-pipeline/blob/main/notebooks/splat_to_train_pipeline.ipynb) · [scan_to_splat](https://colab.research.google.com/github/trevorkw7/cis-5810-pipeline/blob/main/notebooks/scan_to_splat.ipynb)
+- Colab: [midterm demo](https://colab.research.google.com/github/trevorkw7/cis-5810-pipeline/blob/main/notebooks/splat_to_train_midterm_report_demo.ipynb)
 
 | Midterm (T4) | |
 |---|---|
@@ -20,14 +20,16 @@ Photos + text prompts → Gaussian splat → per-object splats → live object t
 
 ```
 notebooks/
-  splat_to_train_pipeline.ipynb   midterm pipeline
-  scan_to_splat.ipynb             video to splat
+  splat_to_train_midterm_report_demo.ipynb   end-to-end demo
+  noise_reduce__splat_mask_voting.ipynb      mask voting
+  camera_registration.ipynb                  camera registration
+  track_objects_and_view.ipynb               object tracking
 pythonviewer/
-  view_poses.py                   pose viewer
-  scene/                          sample scene
-  voted/                          voting output
-docs/train_pipeline.png           train pipeline
-frontend/                         web app
-backend/                          FastAPI server
-proposal/                         YOLO experiment
+  view_poses.py                              pose viewer
+  scene/                                     sample scene
+  voted/                                     voting output
+docs/train_pipeline.png                      train pipeline
+frontend/                                    web app
+backend/                                     FastAPI server
+proposal/                                    YOLO experiment
 ```
