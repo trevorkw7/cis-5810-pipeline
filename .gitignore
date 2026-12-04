@@ -1,4 +1,4 @@
-splat/colmap/images/
+proposal/splat/colmap/images/
 *.zip
 __pycache__/
 .ipynb_checkpoints/
