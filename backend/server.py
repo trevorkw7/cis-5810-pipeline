@@ -1,0 +1,258 @@
+"""Mac backend for the web app (frontend/API.md). Training runs on Modal (modal_app.py, deployed).
+
+  .venv/bin/uvicorn server:app --host 127.0.0.1 --port 8000
+
+The Modal token stays in ~/.modal.toml and is only used here. Scenes live in ~/scenes/<name>/.
+"""
+import asyncio
+import hashlib
+import json
+import os
+import re
+import shutil
+import time
+import zipfile
+from pathlib import Path
+
+import modal
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+
+SCENES = Path(os.environ.get("SCENES_DIR", "~/scenes")).expanduser()
+UPLOADS = SCENES / "_uploads"
+MAX_VIDEO = 1 << 30          # 1 GiB
+MAX_ZIP = 1 << 30
+VIDEO_EXT = {".mov", ".mp4", ".m4v"}
+APP_NAME = "cis5810-scan"
+
+# Modal stage -> frontend stage (API.md) and its share of overall progress
+STAGE_MAP = {"tail": "frames", "frames": "sharpest", "colmap": "colmap", "train": "splatfacto",
+             "calib": "splatfacto", "detect": "yoloe", "vote": "voting", "done": "done"}
+WEIGHTS = [("tail", .02), ("frames", .03), ("colmap", .12), ("train", .55), ("calib", .08),
+           ("detect", .05), ("vote", .15)]
+
+app = FastAPI()
+ORIGINS = os.environ.get("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+app.add_middleware(CORSMiddleware, allow_origins=ORIGINS,
+                   allow_methods=["GET", "POST"], allow_headers=["*"])
+
+job = {"stage": "idle", "progress": 0.0, "error": None, "objects": [], "warnings": [], "scene": None,
+       "call_id": None, "started": None, "timings": {}}
+lock = asyncio.Lock()
+
+
+def safe_name(s, default="scene"):
+    s = re.sub(r"[^A-Za-z0-9_-]+", "_", s or "").strip("_")[:64]
+    return s or default
+
+
+def overall(stage, pct):
+    done, total = 0.0, 0.0
+    for k, w in WEIGHTS:
+        if k == stage:
+            return done + w * pct / 100
+        done += w
+    return 1.0 if stage == "done" else done
+
+
+def safe_extract(zpath: Path, dest: Path):
+    """Unzip with no path traversal, links or absurd sizes. Returns member names."""
+    with zipfile.ZipFile(zpath) as z:
+        names, total = [], 0
+        for i in z.infolist():
+            p = Path(i.filename)
+            if i.filename.startswith(("/", "\\")) or ".." in p.parts or ":" in i.filename:
+                raise HTTPException(400, f"bad path in zip: {i.filename}")
+            if (i.external_attr >> 16) & 0o170000 == 0o120000:
+                raise HTTPException(400, "symlinks not allowed in zip")
+            total += i.file_size
+            names.append(i.filename)
+        if total > 4 * MAX_ZIP:
+            raise HTTPException(400, "zip expands too large")
+        missing = [f for f in ("background.ply", "objects/objects.json") if f not in names]
+        if missing:
+            raise HTTPException(400, f"zip is missing {', '.join(missing)}")
+        tmp = dest.with_name(dest.name + ".tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        for i in z.infolist():
+            out = (tmp / i.filename).resolve()
+            if not str(out).startswith(str(tmp.resolve()) + os.sep):
+                raise HTTPException(400, f"bad path in zip: {i.filename}")
+            if i.is_dir():
+                out.mkdir(parents=True, exist_ok=True)
+                continue
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(i) as src, open(out, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+    shutil.copy(zpath, tmp / "scene.zip")
+    shutil.rmtree(dest, ignore_errors=True)
+    tmp.rename(dest)
+    return names
+
+
+def set_current(name):
+    (SCENES / "current.txt").write_text(name)
+
+
+def current_zip():
+    f = SCENES / "current.txt"
+    if f.exists():
+        z = SCENES / safe_name(f.read_text()) / "scene.zip"
+        if z.exists():
+            return z
+    return None
+
+
+async def save_upload(up: UploadFile, dest: Path, cap: int):
+    n = 0
+    h = hashlib.sha1()
+    with open(dest, "wb") as f:
+        while chunk := await up.read(1 << 20):
+            n += len(chunk)
+            if n > cap:
+                f.close()
+                dest.unlink(missing_ok=True)
+                raise HTTPException(413, f"file larger than {cap >> 20} MB")
+            h.update(chunk)
+            f.write(chunk)
+    return n, h.hexdigest()
+
+
+@app.post("/api/train")
+async def post_train(video: UploadFile = File(...), prompts: str = Form(...), steps: int = Form(7000)):
+    if lock.locked() or job["stage"] not in ("idle", "done") and not job["error"]:
+        raise HTTPException(409, "a training job is already running")
+    ext = Path(video.filename or "").suffix.lower()
+    if ext not in VIDEO_EXT or not (video.content_type or "video/").startswith(("video/", "application/octet")):
+        raise HTTPException(415, "upload a .mov, .mp4 or .m4v video")
+    try:
+        plist = json.loads(prompts)
+        assert isinstance(plist, list) and plist and all(isinstance(p, str) and 0 < len(p) <= 100 for p in plist)
+        plist = plist[:10]
+    except Exception:
+        raise HTTPException(400, "prompts must be a JSON array of 1-10 short strings")
+    if not 500 <= steps <= 30000:
+        raise HTTPException(400, "steps out of range")
+    UPLOADS.mkdir(parents=True, exist_ok=True)
+    tmp = UPLOADS / f"upload_{int(time.time())}{ext}"
+    size, sha = await save_upload(video, tmp, MAX_VIDEO)
+    head = open(tmp, "rb").read(12)
+    if head[4:8] != b"ftyp":  # MP4/MOV container
+        tmp.unlink()
+        raise HTTPException(415, "not an MP4/MOV video")
+    name = safe_name(Path(video.filename).stem) + "_" + sha[:6]
+    job.update(stage="frames", progress=0.0, error=None, objects=[], warnings=[], scene=name,
+               call_id=None, started=time.time(), timings={})
+    asyncio.create_task(run_job(tmp, plist, name, steps))
+    return {"ok": True, "scene": name, "bytes": size}
+
+
+async def run_job(path: Path, prompts, name, steps):
+    async with lock:
+        try:
+            fn = modal.Function.from_name(APP_NAME, "train")
+            prog = modal.Dict.from_name("cis5810-progress", create_if_missing=True)
+            data = path.read_bytes()
+            call = await fn.spawn.aio(data, prompts, steps, name)
+            del data
+            job["call_id"] = call.object_id
+            while True:
+                try:
+                    r = await call.get.aio(timeout=0)
+                    break
+                except TimeoutError:
+                    pass
+                p = await prog.get.aio(call.object_id)
+                if p:
+                    job["stage"] = STAGE_MAP.get(p["stage"], job["stage"]) if p["stage"] != "done" else job["stage"]
+                    job["progress"] = round(overall(p["stage"], p.get("pct", 0)), 3)
+                    job["detail"] = p.get("msg", "")
+                await asyncio.sleep(2)
+            dest = SCENES / name
+            zpath = UPLOADS / f"{name}.zip"
+            zpath.write_bytes(r["zip"])
+            await asyncio.to_thread(safe_extract, zpath, dest)
+            zpath.unlink(missing_ok=True)
+            (dest / "report.json").write_text(json.dumps(r["report"], indent=2))
+            set_current(name)
+            meta = json.loads((dest / "objects" / "objects.json").read_text())
+            job.update(stage="done", progress=1.0, objects=[o["id"] for o in meta["objects"]],
+                       warnings=r["warnings"], timings=r["timings"])
+        except Exception as e:
+            job.update(error=f"{type(e).__name__}: {e}"[:2000])
+        finally:
+            path.unlink(missing_ok=True)
+
+
+@app.get("/api/train")
+def get_train():
+    keys = ("stage", "progress", "error", "objects", "warnings", "scene", "detail", "timings")
+    return {k: job.get(k) for k in keys} | {"elapsed_s": round(time.time() - job["started"]) if job["started"] else 0}
+
+
+@app.post("/api/scene")
+async def post_scene(scene: UploadFile = File(...)):
+    """Optional fallback: install a scene.zip made elsewhere as the current scene."""
+    if Path(scene.filename or "").suffix.lower() != ".zip":
+        raise HTTPException(415, "upload a .zip")
+    UPLOADS.mkdir(parents=True, exist_ok=True)
+    tmp = UPLOADS / f"scene_{int(time.time())}.zip"
+    try:
+        await save_upload(scene, tmp, MAX_ZIP)
+        if not zipfile.is_zipfile(tmp):
+            raise HTTPException(400, "not a zip file")
+        name = safe_name(Path(scene.filename).stem)
+        names = await asyncio.to_thread(safe_extract, tmp, SCENES / name)
+        set_current(name)
+    finally:
+        tmp.unlink(missing_ok=True)
+    plys = [n for n in names if re.fullmatch(r"objects/[^/]+\.ply", n)]
+    warn = [] if plys else ["no objects/*.ply"]
+    warn += [f"no objects/recentered/{Path(p).name}" for p in plys if f"objects/recentered/{Path(p).name}" not in names]
+    if "live/camera_calib.json" not in names:
+        warn.append("no live/camera_calib.json (live tracking needs it)")
+    return {"ok": True, "scene": name, "objects": [Path(p).stem for p in plys], "warnings": warn}
+
+
+@app.get("/api/scene.zip")
+def get_scene():
+    z = current_zip()
+    if not z:
+        raise HTTPException(404, "no scene yet")
+    return FileResponse(z, media_type="application/zip", filename="scene.zip")
+
+
+@app.websocket("/api/live")
+async def live(ws: WebSocket):
+    """Live tracking (API.md). STUB: replies to each frame with the objects' rest poses.
+
+    In:  {"type": "start"}, then one binary JPEG per message; the client waits for each reply.
+    Out: {"frame": k, "poses": {"<object id>": [16 floats, 4x4 row-major, splat frame]}, "fps": f}
+
+    TODO(live): load the scene once on "start": objects/objects.json (rest poses, recentered plys),
+                live/camera_calib.json (c2w, intrinsics at image_size_registered -> rescale to the frame size).
+    TODO(live): per frame: decode JPEG -> SAM 2 masks per object (YOLOE re-detect when lost)
+                -> 6DoF pose fit warm-started from the last pose -> poses in the splat frame.
+    TODO(live): append each reply to ~/scenes/<scene>/poses.json.
+    """
+    await ws.accept()
+    z = current_zip()
+    poses = {}
+    if z:
+        meta = json.loads((z.parent / "objects" / "objects.json").read_text())
+        poses = {o["id"]: [x for row in o["rest_pose"] for x in row] for o in meta["objects"]}
+    k, t0 = 0, time.time()
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            if msg.get("bytes") is None:
+                continue
+            k += 1
+            # TODO(live): frame = cv2.imdecode(np.frombuffer(msg["bytes"], np.uint8), cv2.IMREAD_COLOR); track it
+            await ws.send_json({"frame": k, "poses": poses, "fps": round(k / max(time.time() - t0, 1e-6), 1)})
+    except WebSocketDisconnect:
+        pass

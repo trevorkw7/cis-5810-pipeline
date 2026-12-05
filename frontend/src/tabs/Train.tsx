@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { STAGES, fetchScene, getTrain, readScene, startTrain, uploadScene, type Scene, type TrainStatus } from '../api'
+import { API_BASE, STAGES, fetchScene, getTrain, readScene, startTrain, type Scene, type TrainStatus } from '../api'
 
 const mb = (b: Blob) => `${(b.size / 1e6).toFixed(1)} MB`
 
@@ -23,16 +23,6 @@ export default function Train({ scene, onScene }: { scene: Scene | null; onScene
     try {
       await startTrain(video, prompts)
       setPolling(true)
-    } catch (e) {
-      setError(String(e))
-    }
-  }
-
-  const upload = async (file: File) => {
-    setError('')
-    try {
-      onScene(await readScene(file))
-      await uploadScene(file)
     } catch (e) {
       setError(String(e))
     }
@@ -95,11 +85,6 @@ export default function Train({ scene, onScene }: { scene: Scene | null; onScene
         <button className="primary" disabled={!video || !prompts.length || polling} onClick={start}>
           {polling ? 'Training…' : 'Start'}
         </button>
-
-        <label className="field alt">
-          <span className="muted">or upload scene.zip</span>
-          <input type="file" accept=".zip" onChange={e => e.target.files?.[0] && upload(e.target.files[0])} />
-        </label>
       </section>
 
       <section className="card">
@@ -111,6 +96,7 @@ export default function Train({ scene, onScene }: { scene: Scene | null; onScene
           ))}
         </ol>
         {error && <p className="err">{error}</p>}
+        {status?.warnings?.map(w => <p key={w} className="err">⚠ {w}</p>)}
       </section>
 
       <section className="card">
@@ -121,6 +107,10 @@ export default function Train({ scene, onScene }: { scene: Scene | null; onScene
             {scene.objects.map(o => (
               <li key={o.name}>{o.name} <span className="muted">{mb(o.ply)}</span></li>
             ))}
+            <li>
+              <a href={`${API_BASE}/api/scene.zip`} download="scene.zip">Download scene.zip</a>
+              <span className="muted"> {scene.calib ? 'with camera calibration' : 'no camera calibration'}</span>
+            </li>
           </ul>
         ) : (
           <p className="muted">No scene yet</p>

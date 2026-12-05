@@ -26,6 +26,7 @@ import numpy as np
 from PIL import Image
 from plyfile import PlyData, PlyElement
 from sklearn.cluster import DBSCAN
+from sklearn.neighbors import NearestNeighbors
 
 SH_C0 = 0.28209479177387814
 
@@ -181,10 +182,11 @@ def build_masks(dets, W, H, img_path, sam, erode):
                 cv2.fillPoly(m, [np.round(polys[k]).astype(np.int32)], 1)
             else:
                 box_fill(m, dets[i]["box"])
-    if erode > 0:
-        kernel = np.ones((2 * erode + 1, 2 * erode + 1), np.uint8)
+    if erode != 0:  # erode > 0 shrinks (removes halos), erode < 0 dilates (absorbs small misalignment)
+        k = abs(erode)
+        kernel = np.ones((2 * k + 1, 2 * k + 1), np.uint8)
         for c in masks:
-            masks[c] = cv2.erode(masks[c], kernel)
+            masks[c] = cv2.erode(masks[c], kernel) if erode > 0 else cv2.dilate(masks[c], kernel)
     return masks
 
 
@@ -229,10 +231,19 @@ def main():
     ap.add_argument("--ztol", type=float, default=0.03, help="z-buffer relative depth tolerance")
     ap.add_argument("--zcell", type=int, default=6, help="z-buffer cell size in pixels")
     ap.add_argument("--opaque", type=float, default=0.3, help="opacity needed to occlude")
-    ap.add_argument("--erode", type=int, default=0, help="shrink masks by N px (removes halos)")
+    ap.add_argument("--erode", type=int, default=0, help="shrink masks by N px (removes halos); negative dilates")
     ap.add_argument("--eps-frac", type=float, default=0.01, help="DBSCAN eps as fraction of scene size")
     ap.add_argument("--min-samples", type=int, default=15)
-    ap.add_argument("--min-cluster", type=int, default=300, help="drop instances smaller than this")
+    ap.add_argument("--min-cluster", type=int, default=0,
+                    help="fixed min size for extra instances; 0 = adaptive (second-frac x largest)")
+    ap.add_argument("--abs-min", type=int, default=25, help="never keep an instance smaller than this")
+    ap.add_argument("--second-frac", type=float, default=0.25,
+                    help="extra instances of a class must be >= this fraction of its largest")
+    ap.add_argument("--min-seed", type=int, default=300, help="relax the vote if fewer seeds than this")
+    ap.add_argument("--relax-thresh", type=float, default=0.35)
+    ap.add_argument("--grow-thresh", type=float, default=0.25,
+                    help="grow instances into neighbours with at least this vote ratio (1 = off)")
+    ap.add_argument("--grow-iters", type=int, default=2)
     ap.add_argument("--min-opacity", type=float, default=0.03)
     args = ap.parse_args()
 
@@ -248,16 +259,21 @@ def main():
     cand = {}
     if dp:
         cand["dataparser-inverse"] = to_colmap_frame(xyz_raw, dp)
+        if "applied_transform" in T:  # ns-process-data frames are stored before this rotation
+            A = np.array(T["applied_transform"], dtype=np.float64)[:, :3]
+            cand["dataparser-inverse+applied"] = cand["dataparser-inverse"] @ A.T
     cand["as-is"] = xyz_raw
     if len(cand) > 1 and rgb is not None:
         scores = {k: color_error(x, rgb, opacity, cams, args) for k, x in cand.items()}
         print("[align] colour error (lower is better):",
               {k: round(s, 3) for k, s in scores.items()})
         mode = min(scores, key=scores.get)
+        if scores[mode] > 0.15:
+            print("  WARNING: no candidate frame lines up well with the photos (colour error > 0.15).")
     else:
         mode = next(iter(cand))
     xyz = cand[mode]
-    print(f"[align] using '{mode}'" + (f" ({dp})" if mode == "dataparser-inverse" else ""))
+    print(f"[align] using '{mode}'" + (f" ({dp})" if mode.startswith("dataparser-inverse") else ""))
 
     # --- masks source
     dets = get_detections(args, cams)
@@ -295,38 +311,73 @@ def main():
               "Try --dataparser <path> or --no-dataparser, and check that transforms.json "
               "is the same one used for training.")
     if not hits:
-        raise SystemExit("No detections at all - nothing to vote with.")
+        print("WARNING: no detections at all - nothing to vote with; every Gaussian is background.")
 
-    # --- decide labels + split into instances
+    # --- decide labels + split into instances (adaptive per class)
+    # Fixed cutoffs fail on an undertrained or thinly covered splat: a small object
+    # may get only ~50-100 strict votes. So, per class:
+    #   1. seeds = strict vote (seen >= min_seen, ratio >= thresh); if too few, relax
+    #      to (seen >= 2, ratio >= relax_thresh);
+    #   2. DBSCAN the seeds; keep the largest cluster if >= abs_min, and any other
+    #      cluster >= max(abs_min, second_frac * largest) (or the fixed --min-cluster);
+    #   3. grow each kept cluster into neighbours within eps whose ratio >= grow_thresh.
     classes = list(hits)
-    ratio = np.stack([hits[c] / np.maximum(seen, 1) for c in classes], 1)
+    ratio = np.stack([hits[c] / np.maximum(seen, 1) for c in classes] or [np.zeros(N)], 1)
     best, bestv = ratio.argmax(1), ratio.max(1)
-    chosen = (seen >= args.min_seen) & (bestv >= args.thresh)
 
     lo, hi = np.percentile(xyz, 1, axis=0), np.percentile(xyz, 99, axis=0)
     eps = args.eps_frac * float(np.linalg.norm(hi - lo))
     labels = np.full(N, -1, np.int32)
-    instances = []
+    instances, report = [], {}
+    n_views = {c: sum(any(x["class"] == c for x in v) for v in dets.values()) for c in classes}
     for ci, cls in enumerate(classes):
-        idx = np.nonzero(chosen & (best == ci))[0]
-        print(f"[class] {cls}: {len(idx):,} Gaussians passed the vote")
-        if len(idx) < args.min_cluster:
+        rep = report.setdefault(cls, {"views_detected": n_views.get(cls, 0)})
+        mine = best == ci
+        idx = np.nonzero(mine & (seen >= args.min_seen) & (bestv >= args.thresh))[0]
+        rep["strict_votes"] = int(len(idx))
+        rep["relaxed"] = False
+        if len(idx) < args.min_seed:
+            idx2 = np.nonzero(mine & (seen >= 2) & (bestv >= args.relax_thresh))[0]
+            if len(idx2) > len(idx):
+                idx, rep["relaxed"] = idx2, True
+        rep["seed_votes"] = int(len(idx))
+        print(f"[class] {cls}: {rep['strict_votes']:,} strict votes, {len(idx):,} seeds"
+              + (" (relaxed)" if rep["relaxed"] else "") + f", detected in {rep['views_detected']} views")
+        rep["instances"] = []
+        if len(idx) < args.abs_min:
             continue
-        cl = DBSCAN(eps=eps, min_samples=args.min_samples).fit_predict(xyz[idx])
+        ms = int(min(args.min_samples, max(4, len(idx) // 20)))
+        cl = DBSCAN(eps=eps, min_samples=ms).fit_predict(xyz[idx])
         groups = sorted(((int((cl == k).sum()), k) for k in set(cl) if k != -1), reverse=True)
-        for rank, (n, k) in enumerate(groups):
-            if n < args.min_cluster:
-                continue
+        if not groups:
+            continue
+        cut = args.min_cluster if args.min_cluster > 0 else max(args.abs_min, int(args.second_frac * groups[0][0]))
+        keep = [g for r, g in enumerate(groups) if (g[0] >= args.abs_min if r == 0 else g[0] >= cut)]
+        cand = np.nonzero((labels < 0) & (ratio[:, ci] >= args.grow_thresh) & (seen >= 1))[0]
+        nn = NearestNeighbors(radius=eps).fit(xyz[cand]) if len(cand) and args.grow_thresh < 1 else None
+        for rank, (n, k) in enumerate(keep):
             gi = idx[cl == k]
+            if nn is not None:
+                for _ in range(args.grow_iters):
+                    nb = nn.radius_neighbors(xyz[gi], return_distance=False)
+                    add = cand[np.unique(np.concatenate(nb))] if len(nb) else cand[:0]
+                    add = add[labels[add] < 0]
+                    grown = np.union1d(gi, add)
+                    if len(grown) == len(gi):
+                        break
+                    gi = grown
             iid = len(instances)
             labels[gi] = iid
-            instances.append({
-                "id": iid, "class": cls, "name": f"{cls}_{rank}", "n_gaussians": n,
+            inst = {
+                "id": iid, "class": cls, "name": f"{cls}_{rank}", "n_gaussians": int(len(gi)),
+                "n_seed": n,
                 "centroid_splat_frame": xyz_raw[gi].mean(0).tolist(),
                 "bbox_splat_frame": [xyz_raw[gi].min(0).tolist(), xyz_raw[gi].max(0).tolist()],
                 "centroid_transforms_frame": xyz[gi].mean(0).tolist(),
                 "bbox_transforms_frame": [xyz[gi].min(0).tolist(), xyz[gi].max(0).tolist()],
-            })
+            }
+            instances.append(inst)
+            rep["instances"].append({"name": inst["name"], "n_gaussians": inst["n_gaussians"], "n_seed": n})
     print(f"[instances] {len(instances)} found (DBSCAN eps={eps:.4f})")
 
     # --- write outputs (positions are written in the ORIGINAL splat frame)
@@ -358,7 +409,7 @@ def main():
     PlyData([PlyElement.describe(dbg, "vertex")]).write(os.path.join(out, "labeled_debug.ply"))
 
     np.save(os.path.join(out, "labels.npy"), labels)
-    json.dump({"alignment": mode, "instances": instances},
+    json.dump({"alignment": mode, "frac_seen": frac_seen, "instances": instances, "classes": report},
               open(os.path.join(out, "instances.json"), "w"), indent=2)
     for inst in instances:
         print(f"  {inst['name']}: {inst['n_gaussians']:,} Gaussians")

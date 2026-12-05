@@ -5,12 +5,10 @@ Base: `http://localhost:8000` (`API_BASE` in `src/api.ts`). The backend runs on 
 | Method | Route | Body | Returns |
 |---|---|---|---|
 | POST | `/api/train` | multipart: `video` (file), `prompts` (JSON string array) | 200 once started |
-| GET | `/api/train` | | `{ stage, progress, error, objects }` |
-| POST | `/api/scene` | multipart: `scene` (scene.zip) | 200 once unzipped |
+| GET | `/api/train` | | `{ stage, progress, error, objects, warnings }` |
 | GET | `/api/scene.zip` | | current scene.zip |
+| POST | `/api/scene` | multipart: `scene` (scene.zip) | 200 once unzipped; optional fallback |
 | WS | `/api/live` | see below | see below |
-
-`POST /api/scene` is the offline backup: it loads a scene.zip made elsewhere instead of training.
 
 ## Train status
 
@@ -20,8 +18,9 @@ The frontend polls `GET /api/train` every 2 s.
 - `progress`: 0 to 1 overall
 - `error`: string or null
 - `objects`: object names, filled when done
+- `warnings`: strings, e.g. a prompt that produced no object, or no still ending for camera calibration
 
-When `stage` is `done`, the backend holds the scene and the frontend fetches `/api/scene.zip`.
+When `stage` is `done`, the backend holds the scene and the frontend fetches `/api/scene.zip`. Both tabs load the last trained scene on open, so nothing needs uploading. `POST /api/scene` is only a fallback to load a different scene.zip.
 
 ## scene.zip
 

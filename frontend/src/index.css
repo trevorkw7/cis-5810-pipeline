@@ -67,3 +67,13 @@ progress { width: 100%; }
 .stages li.past { color: #1a9e4b; }
 .stages li.now { color: var(--accent); font-weight: 600; }
 .field.alt { margin: 20px 0 0; padding-top: 12px; border-top: 1px solid #f0f0f0; }
+
+label.link {
+  cursor: pointer;
+  font-size: 0.85em;
+  text-decoration: underline;
+  opacity: 0.7;
+}
+label.link:hover {
+  opacity: 1;
+}

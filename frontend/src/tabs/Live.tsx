@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { openLive, type Scene } from '../api'
+import { openLive, readScene, uploadScene, type Scene } from '../api'
 
-export default function Live({ scene }: { scene: Scene | null }) {
+export default function Live({ scene, onScene }: { scene: Scene | null; onScene: (s: Scene) => void }) {
   const video = useRef<HTMLVideoElement>(null)
   const live = useRef<ReturnType<typeof openLive> | null>(null)
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
@@ -9,6 +9,18 @@ export default function Live({ scene }: { scene: Scene | null }) {
   const [tracking, setTracking] = useState(false)
   const [fps, setFps] = useState(0)
   const [error, setError] = useState('')
+
+  // fallback only: Live already shows the last trained scene
+  const loadZip = async (file: File) => {
+    setError('')
+    try {
+      const s = await readScene(file)
+      await uploadScene(file)
+      onScene(s)
+    } catch (e) {
+      setError(String(e))
+    }
+  }
 
   const refreshDevices = async () => {
     const all = await navigator.mediaDevices.enumerateDevices()
@@ -77,6 +89,15 @@ export default function Live({ scene }: { scene: Scene | null }) {
         </label>
         <button className="primary" disabled={tracking || !scene} onClick={() => setTracking(true)}>Start tracking</button>
         <button disabled={!tracking} onClick={() => setTracking(false)}>Stop</button>
+        <span className="muted">
+          {scene
+            ? `${scene.objects.map(o => o.name).join(', ') || 'no objects'} · ${scene.calib ? 'camera calibrated' : 'no camera_calib.json'}`
+            : 'no scene yet: train one first'}
+        </span>
+        <label className="link">
+          load a different scene
+          <input type="file" accept=".zip" hidden disabled={tracking} onChange={e => e.target.files?.[0] && loadZip(e.target.files[0])} />
+        </label>
         <span className={`dot ${tracking ? 'on' : ''}`}>{tracking ? `${fps.toFixed(1)} fps` : 'idle'}</span>
       </div>
 
@@ -87,7 +108,7 @@ export default function Live({ scene }: { scene: Scene | null }) {
         </div>
         <div className="pane placeholder">
           <p>3D splat viewer</p>
-          <p className="muted">{scene ? `background + ${scene.objects.map(o => o.name).join(', ')}` : 'train or upload a scene first'}</p>
+          <p className="muted">{scene ? `background + ${scene.objects.map(o => o.name).join(', ')}` : 'train a scene first'}</p>
         </div>
       </div>
     </div>

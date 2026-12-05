@@ -11,6 +11,7 @@ export interface TrainStatus {
   progress: number
   error: string | null
   objects: string[]
+  warnings?: string[]
 }
 
 export type Mat4 = number[]
