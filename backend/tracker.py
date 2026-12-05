@@ -30,6 +30,8 @@ LOST_AFTER = 4
 CELL = 4                 # occlusion grid cell, tracking pixels
 MOTION_COST = 0.15       # score penalty per object extent moved (prefer staying put when ambiguous)           # frames below ACCEPT before the wide search starts
 SMOOTH_MIN_CUTOFF, SMOOTH_BETA = 1.5, 1.0
+CHANGE = 0.08           # colour distance (0..1 RGB) from the first frame that counts as changed
+RELIGHT_EVERY = 5        # frames between exposure / white balance refits
 C0 = 0.28209479177387814  # SH degree-0 constant
 
 
@@ -141,7 +143,7 @@ class Tracker:
         self.color = None                                              # splat colour -> camera colour (4x3 affine)
 
     # ---- scoring ----
-    def _score(self, o, img, Rs, ds, npts=None):
+    def _score(self, o, img, Rs, ds, npts=None, raw=False):
         """Rs (K,3,3) yaw rotations, ds (G,2) plane offsets -> colour agreement, colour correlation, each (K, G).
         Points hidden by another object
         (self.zbuf, its depth on a CELL grid of the tracking image) don't count as visible."""
@@ -164,6 +166,8 @@ class Tracker:
         inside &= z < self.zbuf[cy, cx]
         nfront = front.sum(-1)
         pix = img[np.clip(vi, 0, h - 1), np.clip(ui, 0, w - 1)]        # (K, G, M, 3)
+        if raw:                                                        # mean of the image under the visible points
+            return ((pix[..., 0] * inside).sum(-1) / np.maximum(inside.sum(-1), 1),)
         d2 = ((pix - rgb) ** 2).sum(-1)
         wt = inside.astype(np.float32)
         cnt = wt.sum(-1)
@@ -182,15 +186,8 @@ class Tracker:
         ths = th0 + np.arange(-aspan, aspan + 1e-9, astep)
         g = np.arange(-span, span + 1e-9, step) * o["ext"]
         ds = d0 + np.stack(np.meshgrid(g, g, indexing="ij"), -1).reshape(-1, 2)
-        # two objects can't stand in the same place: drop offsets that overlap another object's footprint
-        me = o["c0"] @ self.U.T
-        for p in self.objs:
-            if p is not o:
-                gap = np.linalg.norm(me + ds - (p["c0"] @ self.U.T + p["d"]), axis=1)
-                ds = ds[gap > 0.8 * (o["r"] + p["r"])]
-        # and an object stands on the table: there must be table under it (the splat has a hole where it stood)
-        if len(ds):
-            ds = ds[self.table.query(me + ds)[0] < o["r"] + 0.1 * o["ext"]]
+        # two objects can't stand in the same place, and an object stands on the table (the splat has a hole where it stood)
+        ds = self._feasible(o, ds)
         if not len(ds):
             return th0, d0, 0.0, -1.0
         half = np.diag([0.5, 0.5, 1.0])
@@ -206,6 +203,62 @@ class Tracker:
         s, c = self._score(o, img, rot_about(self.n, ths), ds)
         i, j = np.unravel_index(np.argmax(s), s.shape)
         return ths[i], ds[j], float(s[i, j]), float(c[i, j])
+
+    def _changed(self, img2):
+        """Pixels (half size) that differ from the first frame, after the exposure fit: where things moved to or from,
+        and hands. A lost object is only looked for there: plain colour agreement alone also likes look-alike patches
+        of the static scene (the orange table for BB-8's base, the white map for the mug)."""
+        f0 = cv2.resize(self.f0, (img2.shape[1], img2.shape[0]), interpolation=cv2.INTER_AREA)
+        L = getattr(self, "L", None)
+        if L is not None:
+            f0 = np.clip(f0.reshape(-1, 3) @ L[:3] + L[3], 0, 1).reshape(f0.shape)
+        diff = np.linalg.norm(cv2.GaussianBlur(img2 - f0, (0, 0), 1.5), axis=2)
+        return cv2.dilate((diff > CHANGE).astype(np.uint8), np.ones((5, 5), np.uint8)).astype(np.float32)
+
+    def _wide(self, o, img, img2):
+        """Lost: coarse search over the table and all headings, restricted to changed pixels, then refine the best few
+        candidates locally (a patterned object's score is sharply peaked in yaw)."""
+        ths = o["th"] + np.arange(-np.pi, np.pi, np.radians(30))
+        g = np.arange(-1.5 * o["ext"], 1.5 * o["ext"] + 1e-9, 0.5 * o["r"])
+        ds = o["d"] + np.stack(np.meshgrid(g, g, indexing="ij"), -1).reshape(-1, 2)
+        ds = self._feasible(o, ds)
+        if not len(ds):
+            return o["th"], o["d"], 0.0, -1.0
+        K = self.K; self.K = np.diag([0.5, 0.5, 1.0]) @ K
+        fg = self._score(o, self._changed(img2)[..., None].repeat(3, 2), rot_about(self.n, ths[:1]), ds, 200, raw=True)[0][0]
+        keep = fg > 0.5                                                # most of the object's pixels changed
+        if not keep.any():
+            self.K = K
+            return o["th"], o["d"], 0.0, -1.0
+        ds = ds[keep]
+        s = self._score(o, img2, rot_about(self.n, ths), ds, 200)[0]
+        self.K = K
+        best = (o["th"], o["d"], 0.0, -1.0)
+        for _ in range(4):                                             # the best few, at least a footprint apart
+            i, j = np.unravel_index(np.argmax(s), s.shape)
+            if s[i, j] <= 0:
+                break
+            r = self._search(o, img, img2, ths[i], ds[j], 0.5 * o["r"] / o["ext"], 0.25 * o["r"] / o["ext"], np.radians(20), np.radians(5))
+            for _ in range(3):                                         # position and heading trade off: climb a few times
+                r2 = self._search(o, img, img2, r[0], r[1], 0.3 * o["r"] / o["ext"], 0.15 * o["r"] / o["ext"], np.radians(9), np.radians(3))
+                if r2[2] <= r[2] + 1e-4:
+                    break
+                r = r2
+            if r[2] > best[2]:
+                best = r
+            s[:, np.linalg.norm(ds - ds[j], axis=1) < 1.5 * o["r"]] = 0
+        return best
+
+    def _feasible(self, o, ds):
+        """Drop plane offsets where the object would overlap another object or stand off the table."""
+        me = o["c0"] @ self.U.T
+        for p in self.objs:
+            if p is not o:
+                gap = np.linalg.norm(me + ds - (p["c0"] @ self.U.T + p["d"]), axis=1)
+                ds = ds[gap > 0.8 * (o["r"] + p["r"])]
+        if len(ds):
+            ds = ds[self.table.query(me + ds)[0] < o["r"] + 0.1 * o["ext"]]
+        return ds
 
     def _zbuf(self, skip):
         """Depth of the other objects' front surfaces, per CELL of the tracking image (inf where none)."""
@@ -243,8 +296,32 @@ class Tracker:
             keep = r < np.percentile(r, 70)
             M = np.linalg.lstsq(A1[keep], B[keep], rcond=None)[0]
         for o in self.objs:
-            o["cam_rgb"] = np.clip(np.column_stack([o["rgb"], np.ones(len(o["rgb"]))]) @ M, 0, 1).astype(np.float32)
+            o["cam_rgb"] = o["cam_rgb0"] = np.clip(np.column_stack([o["rgb"], np.ones(len(o["rgb"]))]) @ M, 0, 1).astype(np.float32)
         self.color = M
+
+    def _relight(self, img):
+        """Exposure / white balance drift (auto exposure reacts to a hand coming in): fit an affine map from the first
+        frame's colours to this frame's on pixels away from every object (then the static table and room), trimmed so a
+        hand doesn't count, and apply it to the objects' expected colours."""
+        m = np.ones((self.TH, self.TW), bool)
+        for o in self.objs:
+            for th, d in ((o["th"], o["d"]), (0.0, np.zeros(2))):
+                uv, z = project(o["P"] @ rot_about(self.n, [th])[0].T + o["c0"] + d @ self.U, self.W2C, self.K, self.K1)
+                uv = np.clip(uv, -1e4, 1e4); ok = (z > 0) & (uv[:, 0] >= 0) & (uv[:, 0] < self.TW) & (uv[:, 1] >= 0) & (uv[:, 1] < self.TH)
+                mm = np.zeros((self.TH, self.TW), np.uint8); mm[uv[ok, 1].astype(int), uv[ok, 0].astype(int)] = 1
+                m &= cv2.dilate(mm, np.ones((15, 15), np.uint8)) == 0
+        ys, xs = np.nonzero(m)
+        if len(ys) < 1000:
+            return
+        pick = np.random.default_rng(self.nframe).choice(len(ys), 4000)
+        A = np.column_stack([self.f0[ys[pick], xs[pick]], np.ones(4000)]); B = img[ys[pick], xs[pick]]
+        keep = np.ones(4000, bool)
+        for _ in range(3):
+            L = np.linalg.lstsq(A[keep], B[keep], rcond=None)[0]
+            r = np.linalg.norm(A @ L - B, axis=1); keep = r < np.percentile(r, 60)
+        self.L = L if getattr(self, "L", None) is None else 0.5 * self.L + 0.5 * L
+        for o in self.objs:
+            o["cam_rgb"] = np.clip(np.column_stack([o["cam_rgb0"], np.ones(len(o["cam_rgb0"]))]) @ self.L, 0, 1).astype(np.float32)
 
     def step(self, jpeg: bytes) -> dict:
         """JPEG in, {id: 4x4 recentered ply -> splat frame} out."""
@@ -258,6 +335,11 @@ class Tracker:
         first = self.color is None
         if first:
             self._fit_color(img)
+            self.f0, self.nframe = img, 0
+        else:
+            self.nframe += 1
+            if self.nframe % RELIGHT_EVERY == 0:
+                self._relight(img)
         out = {}
         for o in self.objs:
             self.zbuf = self._zbuf(o)
@@ -271,7 +353,7 @@ class Tracker:
                     if s < 0.95 * o["s"]:
                         th, d, s, c = self._search(o, img, img2, o["th"], o["d"], 0.3, 0.06, np.radians(15), np.radians(5))
                 else:                                                  # wide search over the table and all headings
-                    th, d, s, c = self._search(o, img, img2, o["th"], o["d"], 1.5, 0.15, np.pi, np.radians(30), 250)
+                    th, d, s, c = self._wide(o, img, img2)
                 here = kc >= STAY * o["ref"]                           # it still looks like the object where it was
                 small = np.linalg.norm(d - o["d"]) < 0.08 * o["ext"] and abs(th - o["th"]) < np.radians(8)
                 # a candidate that keeps showing up in the same place for CONFIRM frames also counts (a plain object
