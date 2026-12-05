@@ -7,6 +7,7 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
   const live = useRef<ReturnType<typeof openLive> | null>(null)
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [deviceId, setDeviceId] = useState('')
+  const [clip, setClip] = useState<File | null>(null) // LOCAL TEST: a recorded video instead of the camera
   const [tracking, setTracking] = useState(false)
   const [fps, setFps] = useState(0)
   const [error, setError] = useState('')
@@ -47,7 +48,16 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
   }, [])
 
   useEffect(() => {
-    if (!deviceId) return
+    if (!clip || !video.current) return
+    const url = URL.createObjectURL(clip)
+    video.current.srcObject = null
+    video.current.src = url
+    video.current.loop = true
+    return () => URL.revokeObjectURL(url)
+  }, [clip])
+
+  useEffect(() => {
+    if (!deviceId || clip) return
     let stream: MediaStream | undefined
     navigator.mediaDevices
       .getUserMedia({ video: { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } } })
@@ -58,7 +68,7 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
       })
       .catch(e => setError(String(e)))
     return () => stream?.getTracks().forEach(t => t.stop())
-  }, [deviceId])
+  }, [deviceId, clip])
 
   useEffect(() => {
     if (!tracking) return
@@ -111,6 +121,10 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
           <select value={deviceId} onChange={e => setDeviceId(e.target.value)}>
             {devices.map((d, i) => <option key={d.deviceId} value={d.deviceId}>{d.label || `Camera ${i + 1}`}</option>)}
           </select>
+        </label>
+        <label>
+          or video
+          <input type="file" accept="video/*" disabled={tracking} onChange={e => setClip(e.target.files?.[0] ?? null)} />
         </label>
         <button className="primary" disabled={tracking || !scene} onClick={() => setTracking(true)}>Start tracking</button>
         <button disabled={!tracking} onClick={() => setTracking(false)}>Stop</button>
