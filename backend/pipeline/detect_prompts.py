@@ -15,9 +15,12 @@ ap.add_argument("--imgsz", type=int, default=960)
 a = ap.parse_args()
 
 prompts = json.loads(a.prompts)
-names = list(prompts)
+# a prompt may list several phrasings, "toy robot|ball robot|BB-8": each becomes a detector class, all count for the object
+texts, names = [], []
+for n, p in prompts.items():
+    for t in p.split("|"):
+        texts.append(t.strip()); names.append(n)
 model = YOLOE(a.weights)
-texts = [prompts[n] for n in names]
 model.set_classes(texts, model.get_text_pe(texts))
 T = json.load(open(os.path.join(a.root, "transforms.json")))
 dets, t0 = {}, time.time()
@@ -31,5 +34,5 @@ for fr in T["frames"]:
     dets[fr["file_path"]] = list(best.values())
 dt = time.time() - t0
 json.dump(dets, open(a.out, "w"), indent=1)
-hit = {n: sum(any(d["class"] == n for d in v) for v in dets.values()) for n in names}
+hit = {n: sum(any(d["class"] == n for d in v) for v in dets.values()) for n in prompts}
 print(f"[detect] {len(dets)} photos in {dt:.1f}s ({dt/len(dets):.2f}s/photo); views with each object: {hit}")
