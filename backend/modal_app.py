@@ -1,6 +1,6 @@
 """Scan-to-splat on Modal: one phone video + text prompts -> splat -> background.ply + per-object plys.
 
-Port of notebooks scan_to_splat.ipynb. Stages, each cached on the Modal Volume under /vol/scenes/<scene>/:
+Port of notebooks/splat_to_train_midterm_report_demo.ipynb. Stages, each cached on the Modal Volume under /vol/scenes/<scene>/:
   frames  video -> NUM_FRAMES sharpest frames                (ffmpeg + Laplacian variance)
   colmap  ns-process-data images (COLMAP, sequential)        -> proc/
   train   ns-train splatfacto + ns-export gaussian-splat     -> splat/s<steps>_d<downscale>/splat.ply

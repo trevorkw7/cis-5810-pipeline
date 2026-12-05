@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
-import { API_BASE, STAGES, fetchScene, getTrain, readScene, startTrain, type Scene, type TrainStatus } from '../api'
+import { API_BASE, STAGES, clearScene, fetchScene, getTrain, readScene, startTrain, type Scene, type TrainStatus } from '../api'
 
 const mb = (b: Blob) => `${(b.size / 1e6).toFixed(1)} MB`
 
-export default function Train({ scene, onScene }: { scene: Scene | null; onScene: (s: Scene) => void }) {
+export default function Train({ scene, onScene }: { scene: Scene | null; onScene: (s: Scene | null) => void }) {
   const [video, setVideo] = useState<File | null>(null)
   const [prompts, setPrompts] = useState<string[]>([])
   const [draft, setDraft] = useState('')
@@ -27,6 +27,27 @@ export default function Train({ scene, onScene }: { scene: Scene | null; onScene
       setError(String(e))
     }
   }
+
+  const clear = async () => {
+    setError('')
+    try {
+      await clearScene()
+      onScene(null)
+      setStatus(null)
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  // pick up a job that was started before this page opened
+  useEffect(() => {
+    getTrain()
+      .then(s => {
+        setStatus(s)
+        if (s.stage !== 'idle' && s.stage !== 'done' && !s.error) setPolling(true)
+      })
+      .catch(() => {})
+  }, [])
 
   useEffect(() => {
     if (!polling) return
@@ -100,7 +121,10 @@ export default function Train({ scene, onScene }: { scene: Scene | null; onScene
       </section>
 
       <section className="card">
-        <h2>Objects</h2>
+        <div className="head">
+          <h2>Objects</h2>
+          {polling ? <span className="muted">training…</span> : scene && <button onClick={clear}>Clear</button>}
+        </div>
         {scene ? (
           <ul className="files">
             <li>background.ply <span className="muted">{mb(scene.background)}</span></li>

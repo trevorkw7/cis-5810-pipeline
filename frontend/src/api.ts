@@ -56,6 +56,10 @@ export function uploadScene(zip: File) {
   return fetch(`${API_BASE}/api/scene`, { method: 'POST', body }).then(ok)
 }
 
+export function clearScene() {
+  return fetch(`${API_BASE}/api/scene`, { method: 'DELETE' }).then(ok)
+}
+
 export function fetchScene(): Promise<Blob> {
   return fetch(`${API_BASE}/api/scene.zip`).then(ok).then(r => r.blob())
 }

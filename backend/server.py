@@ -19,6 +19,8 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, W
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
+from tracker import Tracker
+
 SCENES = Path(os.environ.get("SCENES_DIR", "~/scenes")).expanduser()
 UPLOADS = SCENES / "_uploads"
 MAX_VIDEO = 1 << 30          # 1 GiB
@@ -35,7 +37,7 @@ WEIGHTS = [("tail", .02), ("frames", .03), ("colmap", .12), ("train", .55), ("ca
 app = FastAPI()
 ORIGINS = os.environ.get("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
 app.add_middleware(CORSMiddleware, allow_origins=ORIGINS,
-                   allow_methods=["GET", "POST"], allow_headers=["*"])
+                   allow_methods=["GET", "POST", "DELETE"], allow_headers=["*"])
 
 job = {"stage": "idle", "progress": 0.0, "error": None, "objects": [], "warnings": [], "scene": None,
        "call_id": None, "started": None, "timings": {}}
@@ -92,8 +94,20 @@ def safe_extract(zpath: Path, dest: Path):
     return names
 
 
+# the scene Tracker gets: {"dir", "objects": objects.json["objects"], "calib": camera_calib.json or None}
+current = None
+
+
 def set_current(name):
+    global current
     (SCENES / "current.txt").write_text(name)
+    d = SCENES / safe_name(name)
+    calib = d / "live" / "camera_calib.json"
+    try:
+        current = {"dir": d, "objects": json.loads((d / "objects" / "objects.json").read_text())["objects"],
+                   "calib": json.loads(calib.read_text()) if calib.exists() else None}
+    except (OSError, KeyError, ValueError):
+        current = None   # incomplete scene: still downloadable, live tracking off
 
 
 def current_zip():
@@ -103,6 +117,10 @@ def current_zip():
         if z.exists():
             return z
     return None
+
+
+if (SCENES / "current.txt").exists():
+    set_current((SCENES / "current.txt").read_text())
 
 
 async def save_upload(up: UploadFile, dest: Path, cap: int):
@@ -216,6 +234,18 @@ async def post_scene(scene: UploadFile = File(...)):
     return {"ok": True, "scene": name, "objects": [Path(p).stem for p in plys], "warnings": warn}
 
 
+@app.delete("/api/scene")
+def delete_scene():
+    """Unset the current scene so the app starts empty. Scene folders stay on disk."""
+    if job["stage"] not in ("idle", "done") and not job["error"]:
+        raise HTTPException(409, "training is running")
+    global current
+    (SCENES / "current.txt").unlink(missing_ok=True)
+    current = None
+    job.update(stage="idle", progress=0.0, error=None, objects=[], warnings=[], scene=None, started=None, timings={})
+    return {"ok": True}
+
+
 @app.get("/api/scene.zip")
 def get_scene():
     z = current_zip()
@@ -226,23 +256,13 @@ def get_scene():
 
 @app.websocket("/api/live")
 async def live(ws: WebSocket):
-    """Live tracking (API.md). STUB: replies to each frame with the objects' rest poses.
-
-    In:  {"type": "start"}, then one binary JPEG per message; the client waits for each reply.
-    Out: {"frame": k, "poses": {"<object id>": [16 floats, 4x4 row-major, splat frame]}, "fps": f}
-
-    TODO(live): load the scene once on "start": objects/objects.json (rest poses, recentered plys),
-                live/camera_calib.json (c2w, intrinsics at image_size_registered -> rescale to the frame size).
-    TODO(live): per frame: decode JPEG -> SAM 2 masks per object (YOLOE re-detect when lost)
-                -> 6DoF pose fit warm-started from the last pose -> poses in the splat frame.
-    TODO(live): append each reply to ~/scenes/<scene>/poses.json.
-    """
+    """Protocol in frontend/API.md. Tracking is in tracker.py."""
     await ws.accept()
-    z = current_zip()
-    poses = {}
-    if z:
-        meta = json.loads((z.parent / "objects" / "objects.json").read_text())
-        poses = {o["id"]: [x for row in o["rest_pose"] for x in row] for o in meta["objects"]}
+    if current is None:
+        await ws.close(1011, "no scene")
+        return
+    tracker = await asyncio.to_thread(Tracker, current)
+    log = (current["dir"] / "poses.json").open("a")
     k, t0 = 0, time.time()
     try:
         while True:
@@ -252,7 +272,12 @@ async def live(ws: WebSocket):
             if msg.get("bytes") is None:
                 continue
             k += 1
-            # TODO(live): frame = cv2.imdecode(np.frombuffer(msg["bytes"], np.uint8), cv2.IMREAD_COLOR); track it
-            await ws.send_json({"frame": k, "poses": poses, "fps": round(k / max(time.time() - t0, 1e-6), 1)})
+            poses = await asyncio.to_thread(tracker.step, msg["bytes"])
+            reply = {"frame": k, "poses": {i: [x for row in m for x in row] for i, m in poses.items()},
+                     "fps": round(k / max(time.time() - t0, 1e-6), 1)}
+            log.write(json.dumps(reply | {"t": round(time.time(), 3)}) + "\n")
+            await ws.send_json(reply)
     except WebSocketDisconnect:
         pass
+    finally:
+        log.close()

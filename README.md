@@ -19,6 +19,15 @@ Photos + text prompts → Gaussian splat → per-object splats → live object t
 | Per-photo mAP50, SAM 3 zero-shot | 83.1 |
 | Per-photo mAP50, YOLO v3 | 96.7 |
 
+## How it fits together
+
+browser (`frontend/`, :5173) → Mac backend (`backend/server.py`, :8000) → Modal (`backend/modal_app.py`)
+
+- Train: video and prompts go to Modal; the returned scene.zip is unzipped to `~/scenes/<name>/` and becomes the current scene.
+- Live: camera frames go over `WS /api/live`; `backend/tracker.py` returns object poses.
+
+Routes: [frontend/API.md](frontend/API.md).
+
 ```
 notebooks/
   splat_to_train_midterm_report_demo.ipynb   end-to-end demo
@@ -31,6 +40,6 @@ pythonviewer/
   voted/                                     voting output
 docs/train_pipeline.png                      train pipeline
 frontend/                                    web app
-backend/                                     FastAPI server
+backend/                                     Mac server, Modal app, tracker
 proposal/                                    YOLO experiment
 ```

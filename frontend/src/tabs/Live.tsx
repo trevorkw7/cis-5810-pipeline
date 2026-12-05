@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { openLive, readScene, uploadScene, type Scene } from '../api'
+import { clearScene, openLive, readScene, uploadScene, type Scene } from '../api'
 
-export default function Live({ scene, onScene }: { scene: Scene | null; onScene: (s: Scene) => void }) {
+export default function Live({ scene, onScene }: { scene: Scene | null; onScene: (s: Scene | null) => void }) {
   const video = useRef<HTMLVideoElement>(null)
   const live = useRef<ReturnType<typeof openLive> | null>(null)
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
@@ -10,7 +10,11 @@ export default function Live({ scene, onScene }: { scene: Scene | null; onScene:
   const [fps, setFps] = useState(0)
   const [error, setError] = useState('')
 
-  // fallback only: Live already shows the last trained scene
+  const clear = () =>
+    clearScene()
+      .then(() => onScene(null))
+      .catch(e => setError(String(e).includes('409') ? 'Training is running; clear it after it finishes' : String(e)))
+
   const loadZip = async (file: File) => {
     setError('')
     try {
@@ -78,6 +82,14 @@ export default function Live({ scene, onScene }: { scene: Scene | null; onScene:
     }
   }, [tracking])
 
+  const classes = Object.entries(
+    (scene?.objects ?? []).reduce<Record<string, string[]>>((acc, o) => {
+      const cls = o.name.replace(/_\d+$/, '')
+      ;(acc[cls] ??= []).push(o.name)
+      return acc
+    }, {}),
+  )
+
   return (
     <div className="live">
       <div className="toolbar">
@@ -89,15 +101,6 @@ export default function Live({ scene, onScene }: { scene: Scene | null; onScene:
         </label>
         <button className="primary" disabled={tracking || !scene} onClick={() => setTracking(true)}>Start tracking</button>
         <button disabled={!tracking} onClick={() => setTracking(false)}>Stop</button>
-        <span className="muted">
-          {scene
-            ? `${scene.objects.map(o => o.name).join(', ') || 'no objects'} · ${scene.calib ? 'camera calibrated' : 'no camera_calib.json'}`
-            : 'no scene yet: train one first'}
-        </span>
-        <label className="link">
-          load a different scene
-          <input type="file" accept=".zip" hidden disabled={tracking} onChange={e => e.target.files?.[0] && loadZip(e.target.files[0])} />
-        </label>
         <span className={`dot ${tracking ? 'on' : ''}`}>{tracking ? `${fps.toFixed(1)} fps` : 'idle'}</span>
       </div>
 
@@ -108,8 +111,56 @@ export default function Live({ scene, onScene }: { scene: Scene | null; onScene:
         </div>
         <div className="pane placeholder">
           <p>3D splat viewer</p>
-          <p className="muted">{scene ? `background + ${scene.objects.map(o => o.name).join(', ')}` : 'train a scene first'}</p>
         </div>
+      </div>
+
+      <div className="grid">
+        <section className="card">
+          <div className="head">
+            <h2>Scene</h2>
+            {scene && <button disabled={tracking} onClick={clear}>Clear</button>}
+          </div>
+          {scene ? (
+            <>
+              <table className="classes">
+                <tbody>
+                  {classes.map(([cls, names]) => (
+                    <tr key={cls}>
+                      <td>{cls}</td>
+                      <td>
+                        <div className="chips">
+                          {names.map(n => <span key={n} className="chip plain">{n}</span>)}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {!classes.length && <p className="muted">No objects</p>}
+              <p className={scene.calib ? 'ok' : 'err'}>
+                {scene.calib ? 'Camera calibrated' : 'No live/camera_calib.json, tracking needs it'}
+              </p>
+            </>
+          ) : (
+            <p className="muted">No scene. Train one or load a zip.</p>
+          )}
+        </section>
+
+        <section className="card">
+          <h2>Load scene</h2>
+          <label className="field">
+            <span>scene.zip</span>
+            <input type="file" accept=".zip" disabled={tracking} onChange={e => e.target.files?.[0] && loadZip(e.target.files[0])} />
+          </label>
+          <p className="muted">Must contain:</p>
+          <ul className="files muted">
+            <li>background.ply</li>
+            <li>objects/&lt;class&gt;_&lt;n&gt;.ply</li>
+            <li>objects/recentered/&lt;class&gt;_&lt;n&gt;.ply</li>
+            <li>objects/objects.json</li>
+            <li>live/camera_calib.json</li>
+          </ul>
+        </section>
       </div>
     </div>
   )
