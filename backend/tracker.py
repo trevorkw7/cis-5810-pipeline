@@ -25,6 +25,7 @@ SIGMA_C = 0.12           # colour tolerance (RGB in 0..1) of the robust score
 ACCEPT = 0.6             # take a pose only if its score >= ACCEPT x the object's score at rest
 STAY = 0.85              # the object is still where it was if its score there is >= STAY x rest score
 MOVE_K, MOVE_C = 0.8, 0.7  # a move needs colour agreement and colour correlation this close to the rest values
+PATTERN_C = 0.9          # ... or a pattern correlation this close to the rest value (light changed)
 CONFIRM = 6              # frames a weakly-correlated candidate must hold still before it is taken
 LOST_AFTER = 4
 CELL = 4                 # occlusion grid cell, tracking pixels
@@ -225,8 +226,10 @@ class Tracker:
         ds = self._feasible(o, ds)
         if not len(ds):
             return o["th"], o["d"], 0.0, -1.0
+        # where it stood at the start counts as changed too: moved a little (or back), it overlaps its own old image
+        chg = np.maximum(self._changed(img2), self._footprint(o, img2.shape[:2]))
         K = self.K; self.K = np.diag([0.5, 0.5, 1.0]) @ K
-        fg = self._score(o, self._changed(img2)[..., None].repeat(3, 2), rot_about(self.n, ths[:1]), ds, 200, raw=True)[0][0]
+        fg = self._score(o, chg[..., None].repeat(3, 2), rot_about(self.n, ths[:1]), ds, 200, raw=True)[0][0]
         keep = fg > 0.5                                                # most of the object's pixels changed
         if not keep.any():
             self.K = K
@@ -247,7 +250,8 @@ class Tracker:
                 r = r2
             # a pose further along the viewing ray projects smaller, inside the object's real image, and matches as
             # well: the points just outside the silhouette must not look like the object
-            fit = r[2] - self._ring(o, img, r[0], r[1])
+            ring = self._ring(o, img, r[0], r[1])
+            fit = r[2] - ring if ring > 0 else 0.0                     # 0: the outside can't be seen (frame edge), unverified
             if r[2] > 0 and fit > best_fit:
                 best, best_fit = r, fit
             s[:, np.linalg.norm(ds - ds[j], axis=1) < 1.5 * o["r"]] = 0
@@ -261,6 +265,14 @@ class Tracker:
             return float(self._score(o, img, rot_about(self.n, [th]), d[None])[0][0, 0])
         finally:
             o["P"] = P
+
+    def _footprint(self, o, shape):
+        """The object's image at its rest pose (camera K at this image size), as a 0/1 mask."""
+        f = shape[1] / self.TW
+        uv, z = project(o["P"] + o["c0"], self.W2C, np.diag([f, f, 1.0]) @ self.K, self.K1)
+        uv = np.clip(uv, -1e4, 1e4); ok = (z > 0) & (uv[:, 0] >= 0) & (uv[:, 0] < shape[1]) & (uv[:, 1] >= 0) & (uv[:, 1] < shape[0])
+        m = np.zeros(shape, np.uint8); m[uv[ok, 1].astype(int), uv[ok, 0].astype(int)] = 1
+        return cv2.dilate(m, np.ones((5, 5), np.uint8)).astype(np.float32)
 
     def _feasible(self, o, ds):
         """Drop plane offsets where the object would overlap another object or stand off the table."""
@@ -378,6 +390,8 @@ class Tracker:
                 same = pc is not None and np.linalg.norm(d - pc[1]) < 0.1 * o["ext"] and abs(th - pc[0]) < np.radians(15)
                 o["cand"] = (th, d, pc[2] + 1 if same else 1) if s >= MOVE_K * o["ref"] else None
                 strong = s >= MOVE_K * o["ref"] and (c >= MOVE_C * o["cref"] or o["cand"][2] >= CONFIRM)
+                # a clear colour pattern match also counts when the light changed (agreement drops, correlation doesn't)
+                strong |= s >= ACCEPT * o["ref"] and c >= PATTERN_C * o["cref"]
                 if (here and small and s >= ACCEPT * o["ref"]) or (strong and (small or not here)):
                     o["th"], o["d"], o["lost"], o["s"], o["c"] = th, d, 0, s, c
                 else:                                                  # covered (a hand) or not found: hold the last pose
