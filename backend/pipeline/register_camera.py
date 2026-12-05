@@ -267,7 +267,7 @@ def main():
     print(f"[align] inliers {inl.sum()}/{len(inl)}, centre residual {100 * res[inl].mean() / spread:.2f}% of spread, "
           f"rotation error {np.mean(rot_err):.2f} deg")
     if inl.mean() < 0.7 or np.mean(rot_err) > 3:
-        warn.append("COLMAP-to-splat alignment looks weak")
+        warn.append("weak COLMAP-to-splat alignment")
 
     def to_splat(c2w):
         out = np.eye(4)
@@ -282,7 +282,7 @@ def main():
     C2W[:3, 3] = np.mean([p[:3, 3] for p in poses], 0)
     rot_spread = max(rot_deg(C2W[:3, :3], p[:3, :3]) for p in poses)
     if rot_spread > 1.0:
-        warn.append(f"the live camera moved during the calibration frames ({rot_spread:.1f} deg)")
+        warn.append(f"camera moved {rot_spread:.1f}° during calibration")
     ccam = rec.cameras[by_name[new_reg[0]].camera_id]
     K, dist, intr = cam_K_dist(ccam)
 
@@ -338,8 +338,7 @@ def main():
                "corners_splat": np.median(np.array(cs), 0).tolist()}
         print(f"[tag] {len(per)} frames, meters per splat unit {m_per_unit:.5f} (spread {tag['scale_spread_pct']:.1f}%)")
     else:
-        warn.append("AprilTag not found (or no sparse points around it) in the calibration frames: "
-                    "meters_per_unit is null" + (f"; ids seen {sorted(tag_ids)}" if tag_ids else ""))
+        warn.append("no AprilTag, no metric scale")
 
     # ---- 5. write calib + overlay
     calib = {
