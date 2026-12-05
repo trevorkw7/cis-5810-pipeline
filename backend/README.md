@@ -18,7 +18,7 @@ cd backend && python3 -m venv .venv && .venv/bin/pip install modal fastapi "uvic
   Scenes are kept in `~/scenes/<name>/`; the last one loads on startup.
 
 Filming: orbit the table, then set the phone on the tripod (the live camera spot) and hold still 3–5 s with
-the AprilTag in view. That still ending gives `live/camera_calib.json` and the metric scale.
+the AprilTag in view. That still ending gives `live/camera_calib.json` and the metric scale; without one, the last 0.6 s of the video is used (with a warning).
 
-IMG_5571 (7k steps, half res, L4): frames 11–16 s, COLMAP 3–4.5 min (CPU), train 2.2–3.2 min, export 22–37 s,
+IMG_5571 (7k steps, half res, L4; an H100 trained in 129 s vs 132–193 s, not worth ~5x the price): frames 11–16 s, COLMAP 3–4.5 min (CPU), train 2.2–3.2 min, export 22–37 s,
 YOLOE 8–13 s, voting 13–19 s; about 7–10 min and $0.20–0.25 per scan.

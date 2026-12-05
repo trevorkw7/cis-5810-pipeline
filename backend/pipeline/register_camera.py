@@ -147,7 +147,6 @@ def main():
     ap.add_argument("--tag-size", type=float, default=0.1, help="black square side, meters")
     ap.add_argument("--tag-dict", default="DICT_APRILTAG_36h11")
     ap.add_argument("--tag-id", type=int, default=-1, help="-1 = any id")
-    ap.add_argument("--gpu", default="0", help="COLMAP SIFT on the GPU (1) or CPU (0)")
     ap.add_argument("--source", default="", help="free text stored in the json (e.g. video tail 31.2-34.0 s)")
     a = ap.parse_args()
 
@@ -191,7 +190,7 @@ def main():
     open(f"{W}/new.txt", "w").write("\n".join(new) + "\n")
     cmodel = tcam.model.name if hasattr(tcam.model, "name") else str(tcam.model)
     fe = ["colmap", "feature_extractor", "--database_path", db, "--image_path", f"{W}/images",
-          "--image_list_path", f"{W}/new.txt", "--ImageReader.single_camera", "1", "--SiftExtraction.use_gpu", a.gpu]
+          "--image_list_path", f"{W}/new.txt", "--ImageReader.single_camera", "1", "--SiftExtraction.use_gpu", "0"]
     if same_cam:
         fe += ["--ImageReader.camera_model", cmodel,
                "--ImageReader.camera_params", ",".join(f"{x:.8f}" for x in tcam.params)]
@@ -202,7 +201,7 @@ def main():
     pairs = [(n, o) for n in new for o in old] + [(new[i], new[j]) for i in range(len(new)) for j in range(i + 1, len(new))]
     open(f"{W}/pairs.txt", "w").write("".join(f"{x} {y}\n" for x, y in pairs))
     sh(["colmap", "matches_importer", "--database_path", db, "--match_list_path", f"{W}/pairs.txt",
-        "--match_type", "pairs", "--SiftMatching.use_gpu", a.gpu])
+        "--match_type", "pairs", "--SiftMatching.use_gpu", "0"])
     os.makedirs(f"{W}/reg")
     sh(["colmap", "image_registrator", "--database_path", db, "--input_path", model0, "--output_path", f"{W}/reg"])
     rec = pycolmap.Reconstruction(f"{W}/reg")

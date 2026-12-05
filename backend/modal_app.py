@@ -36,14 +36,14 @@ image = (
     .env({
         "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": "1",
         "QT_QPA_PLATFORM": "offscreen",
-        "TORCH_CUDA_ARCH_LIST": "8.0;8.6;8.9",  # A100, A10, L4
+        "TORCH_CUDA_ARCH_LIST": "8.0;8.6;8.9",  # A100, A10, L4 (gsplat build below adds 9.0 for H100)
         "CUDA_HOME": "/usr/local/cuda", "CC": "gcc", "CXX": "g++",
     })
     .pip_install("torch==2.4.1", "torchvision==0.19.1", index_url="https://download.pytorch.org/whl/cu121")
     .pip_install("numpy<2", "nerfstudio==1.1.5", "ultralytics>=8.3.150", "opencv-python==4.10.0.84",
                  "opencv-python-headless==4.10.0.84", "scikit-learn", "plyfile")
     # gsplat compiled ahead of time (the PyPI wheel JIT-compiles on first use, ~10 min per container)
-    .run_commands("MAX_JOBS=8 pip install --no-build-isolation --no-deps --force-reinstall "
+    .run_commands("TORCH_CUDA_ARCH_LIST='8.0;8.6;8.9;9.0' MAX_JOBS=8 pip install --no-build-isolation --no-deps --force-reinstall "
                   "git+https://github.com/nerfstudio-project/gsplat.git@v1.4.0")
     .run_commands(
         f"mkdir -p {WEIGHTS} && cd {WEIGHTS} && "
@@ -51,18 +51,6 @@ image = (
         "python -c \"from ultralytics import YOLOE; m = YOLOE('yoloe-11s-seg.pt'); "
         "t = ['white mug']; m.set_classes(t, m.get_text_pe(t))\"")
     .pip_install("pycolmap", "numpy<2")  # live camera registration reads the COLMAP model
-    # COLMAP with CUDA (same tool as the Colab's apt colmap, but SIFT extraction/matching run on the GPU).
-    # Installed to /usr/local/bin, ahead of the apt build on PATH; the apt one stays as a fallback.
-    .apt_install("libboost-program-options-dev", "libboost-filesystem-dev", "libboost-graph-dev",
-                 "libboost-system-dev", "libeigen3-dev", "libflann-dev", "libfreeimage-dev", "libmetis-dev",
-                 "libgoogle-glog-dev", "libgtest-dev", "libsqlite3-dev", "libglew-dev", "qtbase5-dev",
-                 "libqt5opengl5-dev", "libcgal-dev", "libceres-dev")
-    .run_commands(
-        "git clone --depth 1 --branch 3.9.1 https://github.com/colmap/colmap.git /opt/colmap-src && "
-        "cmake -S /opt/colmap-src -B /opt/colmap-src/build -GNinja -DCMAKE_BUILD_TYPE=Release "
-        "-DCUDA_ENABLED=ON -DCMAKE_CUDA_ARCHITECTURES='80;86;89;90' -DGUI_ENABLED=OFF && "
-        "ninja -C /opt/colmap-src/build -j8 && ninja -C /opt/colmap-src/build install && "
-        "rm -rf /opt/colmap-src && colmap -h | head -3")
     .add_local_dir(os.path.join(os.path.dirname(__file__), "pipeline"), PIPE)
 )
 
@@ -124,7 +112,7 @@ class Stage:
 @app.function(gpu="L4", cpu=8, memory=32768, timeout=3 * 3600, volumes={VOL: vol})
 def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = None,
           downscale: int = 2, num_frames: int = 60, rerun_from: str = None, vote_args: str = "",
-          tag_size: float = 0.1, calib_window: str = "", colmap_gpu: bool = False, return_files: bool = True):
+          tag_size: float = 0.1, calib_window: str = "", return_files: bool = True):
     """Run (or resume) the pipeline. Returns {scene, zip: scene.zip bytes, report, warnings, timings}.
 
     video       raw video bytes; may be None to reuse the scene's stored video
@@ -133,7 +121,6 @@ def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = Non
     rerun_from  force this stage and everything after it: frames|colmap|train|detect|vote
     vote_args   extra flags for splat_mask_voting.py, e.g. "--thresh 0.4"
     tag_size    AprilTag (36h11) black-square side in meters, for meters_per_unit
-    colmap_gpu  SIFT on the GPU (CUDA COLMAP). Off: on IMG_5571 it registered 2/60 frames vs 60/60 on CPU
     calib_window "start,end" seconds: use this stretch for the live camera instead of the auto-detected
                 still ending (training frames are not changed). For testing or a failed detection.
     """
@@ -170,7 +157,7 @@ def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = Non
     # Find that still ending: it is kept out of training and used to register the live camera.
     t = time.time()
     _progress("tail", 0, "finding the still ending")
-    st = Stage(f"{S}/tail", _h(sha, "tail-v1", calib_window), "frames" in force)
+    st = Stage(f"{S}/tail", _h(sha, "tail-v2", calib_window), "frames" in force)
     if not st.done():
         shutil.rmtree(st.path, ignore_errors=True)
         os.makedirs(st.path)
@@ -179,6 +166,11 @@ def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = Non
             info = {"start_s": a_, "end_s": b_, "manual": True}
         else:
             info = _find_still_tail(vid)
+            if not info:  # fallback: the last moment of the video (handheld test scans), flagged in warnings
+                import subprocess
+                d = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                                   "-of", "csv=p=0", vid]))
+                info = {"start_s": max(d - 0.6, 0.0), "end_s": d, "manual": True, "fallback": True}
         if info:
             _sh(["ffmpeg", "-loglevel", "error", "-ss", f"{info['start_s'] + 0.2:.2f}", "-to",
                  f"{info['end_s'] - 0.1:.2f}", "-i", vid, "-vf",
@@ -191,9 +183,9 @@ def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = Non
         T["tail"] = time.time() - t
     tail = json.load(open(f"{st.path}/tail.json"))
     tail_dir = st.path
-    if not tail:
+    if tail.get("fallback"):
         warnings.append("no still ending found in the video (hold the phone still on the tripod for 3-5 s "
-                        "at the end), so there is no live camera calibration.")
+                        "at the end), so the camera calibration uses the last moment of the video instead.")
 
     # ---------------------------------------------------------------- 1. frames
     t = time.time()
@@ -227,13 +219,13 @@ def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = Non
     # ---------------------------------------------------------------- 2. colmap
     t = time.time()
     _progress("colmap", 0, "starting")
-    st = Stage(f"{S}/proc", _h(st.fp, "colmap-seq-v1") + ("-gpu" if colmap_gpu else ""),
+    st = Stage(f"{S}/proc", _h(st.fp, "colmap-seq-v1"),
                "colmap" in force or "frames" in T)
     if not st.done():
         work = "/tmp/proc"
         shutil.rmtree(work, ignore_errors=True)
         _sh(["ns-process-data", "images", "--data", f"{S}/frames", "--output-dir", work,
-             "--matching-method", "sequential", "--num-downscales", "2"] + ([] if colmap_gpu else ["--no-gpu"]),
+             "--matching-method", "sequential", "--num-downscales", "2", "--no-gpu"],
             log="/tmp/colmap.log")
         shutil.rmtree(st.path, ignore_errors=True)
         shutil.copytree(work, st.path)
@@ -286,7 +278,7 @@ def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = Non
             os.makedirs(st.path)
             try:
                 _sh(["python", f"{PIPE}/register_camera.py", "--proc", proc, "--splat-dir", splat_dir,
-                     "--frames", tail_dir, "--gpu", "1" if colmap_gpu else "0", "--out", f"{st.path}/camera_calib.json", "--tag-size", str(tag_size),
+                     "--frames", tail_dir, "--out", f"{st.path}/camera_calib.json", "--tag-size", str(tag_size),
                      "--source", f"video still ending {tail['start_s']:.1f}-{tail['end_s']:.1f} s"],
                     log=f"{st.path}/register.log")
             except RuntimeError as e:
@@ -502,12 +494,12 @@ def status(call_id: str):
 @app.local_entrypoint()
 def main(prompts: str, video: str = "", scene: str = "", steps: int = 7000, downscale: int = 2,
          num_frames: int = 60, rerun_from: str = "", vote_args: str = "", out: str = "~/scenes",
-         tag_size: float = 0.1, calib_window: str = "", colmap_gpu: bool = False, gpu: str = ""):
+         tag_size: float = 0.1, calib_window: str = "", gpu: str = ""):
     data = open(os.path.expanduser(video), "rb").read() if video else None
     t = time.time()
     fn = train.with_options(gpu=gpu) if gpu else train
     r = fn.remote(data, prompts, steps, scene or None, downscale, num_frames, rerun_from or None, vote_args,
-                     tag_size, calib_window, colmap_gpu)
+                     tag_size, calib_window)
     dest = os.path.join(os.path.expanduser(out), r["scene"] + ".zip")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     open(dest, "wb").write(r["zip"])
