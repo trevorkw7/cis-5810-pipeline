@@ -109,8 +109,10 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
           <video ref={video} autoPlay playsInline muted />
           {error && <p className="err">{error}</p>}
         </div>
-        <div className="pane placeholder">
-          <p>3D splat viewer</p>
+        <div className="Viser 3DGS Viewer">
+          <div style={{ width: '800px', height: '600px', border: '1px solid #ccc' }}>
+            <ViserViewer />
+          </div>
         </div>
       </div>
 
@@ -164,4 +166,24 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
       </div>
     </div>
   )
+}
+
+export function ViserViewer() {
+  const viserUrl = import.meta.env.VITE_VISER_URL || 'http://localhost:8080';
+
+  return (
+    <div style={{ width: '100%', height: '600px' }}>
+      <iframe
+        src={viserUrl}
+        title="Viser 3D Viewer"
+        style={{
+          width: '100%',
+          height: '100%',
+          border: 'none',
+          borderRadius: '8px',
+        }}
+        allow="fullscreen; clipboard-read; clipboard-write"
+      />
+    </div>
+  );
 }

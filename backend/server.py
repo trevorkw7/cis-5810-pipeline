@@ -257,6 +257,16 @@ def get_scene():
 @app.websocket("/api/live")
 async def live(ws: WebSocket):
     """Protocol in frontend/API.md. Tracking is in tracker.py."""
+    """Live tracking (API.md). STUB: replies to each frame with the objects' rest poses.
+
+    In:  {"type": "start"}, then one binary JPEG per message; the client waits for each reply.
+    Out: {"frame": k, "poses": {"<object id>": [16 floats, 4x4 row-major, splat frame]}, "fps": f}
+
+    TODO(live): load the scene once on "start": objects/objects.json (rest poses, recentered plys),
+                live/camera_calib.json (c2w, intrinsics at image_size_registered -> rescale to the frame size).
+    TODO(live): per frame: decode JPEG -> solve transformations using PnP -> poses in the splat frame.
+    TODO(live): append each reply to ~/scenes/<scene>/poses.json.
+    """
     await ws.accept()
     if current is None:
         await ws.close(1011, "no scene")
