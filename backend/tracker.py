@@ -1,11 +1,16 @@
-"""Live tracker: track_object_poses.py's optical-flow + PnP tracker (track_one_pnp), one frame at a time.
+"""Live tracker: model-based, absolute (no frame-to-frame drift).
 
-Same assumptions as offline: the camera is the calibrated tripod camera, the first frame shows the objects at
-their rest poses, and the stream has the registered aspect ratio (frames are resized to TRACK_SCALE x registered).
+The flow + PnP tracker from track_object_poses.py chains frame-to-frame motion: a hand passing over an object drags
+its corners along, and once it drifts it never comes back. Here every frame is scored against the object's own
+splat instead: an object slides and turns on the table, so its pose is (dx, dy, yaw) on the table plane from its rest
+pose. A candidate pose projects the object's Gaussians into the frame and scores how well their colours (splat
+colours, mapped to this camera's colours at start) match the pixels underneath. A local search runs every frame; a
+wide search runs while an object is lost. Poses with a poor score are not taken (the last good pose is held).
+
+Assumes the calibrated, fixed camera; the first frame shows every object at rest. Frames are resized to
+TRACK_SCALE x the registered size, so the stream must have the registered aspect ratio (16:9).
 """
-import sys
 import time
-from pathlib import Path
 
 import cv2
 import numpy as np
@@ -13,32 +18,28 @@ from plyfile import PlyData
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation as Rot
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from track_object_poses import object_reference  # noqa: E402
+TRACK_SCALE = 0.5        # tracking resolution vs image_size_registered (1920x1080 -> 960x540)
+NUM_POINTS = 1500        # Gaussians per object used for scoring
+COARSE_POINTS = 500
+SIGMA_C = 0.12           # colour tolerance (RGB in 0..1) of the robust score
+ACCEPT = 0.6             # take a pose only if its score >= ACCEPT x the object's score at rest
+STAY = 0.85              # the object is still where it was if its score there is >= STAY x rest score
+MOVE_K, MOVE_C = 0.8, 0.7  # a move needs colour agreement and colour correlation this close to the rest values
+CONFIRM = 6              # frames a weakly-correlated candidate must hold still before it is taken
+LOST_AFTER = 4
+CELL = 4                 # occlusion grid cell, tracking pixels
+MOTION_COST = 0.15       # score penalty per object extent moved (prefer staying put when ambiguous)           # frames below ACCEPT before the wide search starts
+SMOOTH_MIN_CUTOFF, SMOOTH_BETA = 1.5, 1.0
+C0 = 0.28209479177387814  # SH degree-0 constant
 
-NUM_POINTS = 3000
-TRACK_SCALE = 0.5
-SMOOTH_MIN_CUTOFF = 1.5
-SMOOTH_BETA = 1.0
 
-
-# ---- copied from track_object_poses.track (nested there, so not importable) ----
-def project(Xw, c2w_cv, K, k1=0.0):
-    w2c = np.linalg.inv(c2w_cv)
+def project(Xw, w2c, K, k1=0.0):
+    """Xw (..., 3) -> pixels (..., 2), depth (...)."""
     Xc = Xw @ w2c[:3, :3].T + w2c[:3, 3]
-    z = Xc[:, 2]; zs = np.maximum(z, 1e-6)
-    x, y = Xc[:, 0] / zs, Xc[:, 1] / zs
+    z = Xc[..., 2]; zs = np.maximum(z, 1e-6)
+    x, y = Xc[..., 0] / zs, Xc[..., 1] / zs
     d = 1 + k1 * (x * x + y * y)
-    return np.stack([K[0, 0] * x * d + K[0, 2], K[1, 1] * y * d + K[1, 2]], 1), z
-
-
-def visible_np(uv, z, h, w, ext, cell=6):
-    ix = np.clip((uv[:, 0] / cell).astype(int), 0, (w - 1) // cell)
-    iy = np.clip((uv[:, 1] / cell).astype(int), 0, (h - 1) // cell)
-    nx = (w - 1) // cell + 1; ny = (h - 1) // cell + 1
-    idx = iy * nx + ix
-    zb = np.full(nx * ny, np.inf); np.minimum.at(zb, idx, z)
-    return (z > 0) & (z <= zb[idx] + 0.12 * ext)
+    return np.stack([K[0, 0] * x * d + K[0, 2], K[1, 1] * y * d + K[1, 2]], -1), z
 
 
 class OneEuro:
@@ -55,17 +56,35 @@ class OneEuro:
         return self.x
 
 
-def _projected_mask(uv, h, w, pad=10):
-    mask = np.zeros((h, w), dtype=np.uint8)
-    valid = (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
-    if np.sum(valid) < 6:
-        return mask
-    hull = cv2.convexHull(uv[valid].astype(np.float32).reshape(-1, 1, 2))
-    cv2.fillConvexPoly(mask, np.int32(hull), 255)
-    if pad > 0:
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
-        mask = cv2.dilate(mask, k)
-    return mask
+def rot_about(n, angles):
+    """(K,) angles -> (K, 3, 3) rotations about unit axis n."""
+    return Rot.from_rotvec(np.outer(angles, n)).as_matrix()
+
+
+def table_normal(bg_xyz, centers, ext, cam_pos):
+    """RANSAC plane through the background near the objects (the table); normal points toward the camera."""
+    rng = np.random.default_rng(0)
+    near = bg_xyz[np.linalg.norm(bg_xyz - centers.mean(0), axis=1) < 3 * ext]
+    if len(near) < 100:
+        near = bg_xyz
+    thr = 0.03 * ext
+    best, best_n = None, 0
+    for _ in range(400):
+        a, b, c = near[rng.choice(len(near), 3, replace=False)]
+        n = np.cross(b - a, c - a)
+        if np.linalg.norm(n) < 1e-9:
+            continue
+        n /= np.linalg.norm(n)
+        # the table is below the objects: every object centre must be on the same (camera) side, above it
+        h = (centers - a) @ n
+        if not (np.all(h > 0) or np.all(h < 0)):
+            continue
+        cnt = int((np.abs((near - a) @ n) < thr).sum())
+        if cnt > best_n:
+            best, best_n = (n, a), cnt
+    n, a = best
+    on = np.abs((bg_xyz - a) @ n) < thr                                # the table's own Gaussians (any distance)
+    return (n if (cam_pos - a) @ n > 0 else -n), bg_xyz[on]
 
 
 class Tracker:
@@ -78,99 +97,211 @@ class Tracker:
         W, H = calib["image_size_registered"]
         it = calib["intrinsics_registered"]
         self.TW, self.TH = round(W * TRACK_SCALE), round(H * TRACK_SCALE)
-        KT = np.array([[it["fx"], 0, it["cx"]], [0, it["fy"], it["cy"]], [0, 0, 1.]])
-        KT[0] *= self.TW / W; KT[1] *= self.TH / H
-        self.KT, self.K1 = KT, float(it["k1"])
+        K = np.array([[it["fx"], 0, it["cx"]], [0, it["fy"], it["cy"]], [0, 0, 1.]])
+        K[0] *= self.TW / W; K[1] *= self.TH / H
+        self.K, self.K1 = K, float(it["k1"])
         self.C2W = np.array(calib["c2w_opencv"]); self.W2C = np.linalg.inv(self.C2W)
-        self.dist = np.array([self.K1, 0.0, 0.0, 0.0])
+        cam = self.C2W[:3, 3]
 
         rng = np.random.default_rng(0)
         self.objs = []
         for o in scene["objects"]:
             v = PlyData.read(str(scene["dir"] / o["ply_recentered"]))["vertex"].data
             xyz = np.column_stack([v[k] for k in ("x", "y", "z")]).astype(float)
-            opaque = v["opacity"] > np.log(0.3 / 0.7)
-            _, ext = object_reference(xyz, opaque)
-            pool = np.flatnonzero(opaque) if opaque.sum() > 200 else np.arange(len(xyz))
-            idx = rng.choice(pool, min(NUM_POINTS, len(pool)), replace=False)
+            rgb = np.clip(0.5 + C0 * np.column_stack([v[f"f_dc_{i}"] for i in range(3)]), 0, 1).astype(np.float32)
+            keep = v["opacity"] > np.log(0.5 / 0.5)                    # opacity > 0.5: the visible surface
+            if keep.sum() < 100:
+                keep = np.ones(len(xyz), bool)
+            idx = rng.choice(np.flatnonzero(keep), min(NUM_POINTS, int(keep.sum())), replace=False)
+            P, rgb = xyz[idx], rgb[idx]
+            lo, hi = np.percentile(P, [2, 98], axis=0)
             rest = np.array(o["rest_pose"], float)
-            self.objs.append(dict(id=o["id"], P=xyz[idx], ext=ext, R=rest[:3, :3].copy(), t=rest[:3, 3].copy(),
-                                  ft=OneEuro(SMOOTH_MIN_CUTOFF, SMOOTH_BETA), fq=OneEuro(SMOOTH_MIN_CUTOFF, SMOOTH_BETA),
-                                  q=None))
-        self.prev_gray = None
+            self.objs.append(dict(id=o["id"], P=P, rgb=rgb, ext=float(np.linalg.norm(hi - lo)), c0=rest[:3, 3].copy(),
+                                  R0=rest[:3, :3].copy(), d=np.zeros(2), th=0.0, lost=0, ref=None,
+                                  ft=OneEuro(SMOOTH_MIN_CUTOFF, SMOOTH_BETA), fq=OneEuro(SMOOTH_MIN_CUTOFF, SMOOTH_BETA), q=None))
 
-    def track_one_pnp(self, P_local, ext, prev_gray, curr_gray, R_prev, t_prev):
-        """track_object_poses.track_one_pnp, unchanged apart from self.* for the camera constants."""
-        h, w = prev_gray.shape
-        P_world_prev = (P_local @ R_prev.T) + t_prev
-        uv_prev_all, z_prev = project(P_world_prev, self.C2W, self.KT, self.K1)
-        vis = visible_np(uv_prev_all, z_prev, h, w, ext)
-        if np.sum(vis) < 10:
-            return R_prev, t_prev, False, 0.0
-        P_local_vis = P_local[vis]
-        uv_prev_vis = uv_prev_all[vis]
-        proj_mask = _projected_mask(uv_prev_vis, h, w, pad=8)
-        pts_2d_prev = cv2.goodFeaturesToTrack(prev_gray, maxCorners=180, qualityLevel=0.01, minDistance=4, mask=proj_mask)
-        if pts_2d_prev is None or len(pts_2d_prev) < 6:
-            return R_prev, t_prev, False, 0.0
-        pts_2d_prev = pts_2d_prev.reshape(-1, 2)
-        dists, nn_idx = cKDTree(uv_prev_vis).query(pts_2d_prev)
-        valid = dists < 5.0
-        pts_2d_prev = pts_2d_prev[valid]
-        pts_3d_matched = P_local_vis[nn_idx[valid]]
-        if len(pts_2d_prev) < 6:
-            return R_prev, t_prev, False, 0.0
-        pts_2d_curr, status, _ = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray, pts_2d_prev.astype(np.float32), None,
-                                                          winSize=(21, 21), maxLevel=3)
-        if status is None or pts_2d_curr is None:
-            return R_prev, t_prev, False, 0.0
-        good = status.ravel() == 1
-        pts_2d_curr = pts_2d_curr[good].astype(np.float64)
-        pts_3d_matched = pts_3d_matched[good].astype(np.float64)
-        if len(pts_2d_curr) < 6:
-            return R_prev, t_prev, False, 0.0
-        T_w_prev = np.eye(4)
-        T_w_prev[:3, :3], T_w_prev[:3, 3] = R_prev, t_prev
-        T_c_prev = self.W2C @ T_w_prev
-        rvec_init, _ = cv2.Rodrigues(T_c_prev[:3, :3])
-        tvec_init = T_c_prev[:3, 3].reshape(3, 1)
-        ok, rvec, tvec, inliers = cv2.solvePnPRansac(
-            objectPoints=pts_3d_matched, imagePoints=pts_2d_curr, cameraMatrix=self.KT, distCoeffs=self.dist,
-            rvec=rvec_init, tvec=tvec_init, useExtrinsicGuess=True, iterationsCount=100, reprojectionError=3.0,
-            flags=cv2.SOLVEPNP_ITERATIVE)
-        if not ok or inliers is None or len(inliers) < 6:
-            return R_prev, t_prev, False, 0.0
-        R_cam, _ = cv2.Rodrigues(rvec)
-        T_obj2cam = np.eye(4)
-        T_obj2cam[:3, :3] = R_cam
-        T_obj2cam[:3, 3] = tvec.ravel()
-        T_obj2world = self.C2W @ T_obj2cam
-        return T_obj2world[:3, :3], T_obj2world[:3, 3], True, float(len(inliers)) / len(pts_2d_curr)
+        centers = np.array([o["c0"] for o in self.objs])
+        ext = float(np.mean([o["ext"] for o in self.objs]))
+        bg = PlyData.read(str(scene["dir"] / "background.ply"))["vertex"].data
+        bg_xyz = np.column_stack([bg[k] for k in ("x", "y", "z")]).astype(float)
+        n, table = table_normal(bg_xyz, centers, ext, cam)
+        u = np.cross(n, [1.0, 0, 0] if abs(n[0]) < 0.9 else [0, 1.0, 0]); u /= np.linalg.norm(u)
+        self.n, self.U = n, np.stack([u, np.cross(n, u)])              # plane axes (2, 3)
+        self.table = cKDTree(table @ self.U.T)                         # table surface, in plane coordinates
+        for o in self.objs:
+            P = o["P"] @ o["R0"].T
+            h = P @ n
+            radial = P - np.outer(h, n)
+            r = np.linalg.norm(radial, axis=1, keepdims=True)
+            nrm = np.where(r > 1e-9, radial / np.maximum(r, 1e-9), 0)
+            top = h > np.percentile(h, 85)
+            nrm[top] = n                                               # cylinder-ish normals: sides radial, top up
+            o["r"] = float(np.percentile(r, 90))                         # footprint radius on the table
+            o["P"], o["nrm"] = P, nrm / np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-9)
+        self.color = None                                              # splat colour -> camera colour (4x3 affine)
+
+    # ---- scoring ----
+    def _score(self, o, img, Rs, ds, npts=None):
+        """Rs (K,3,3) yaw rotations, ds (G,2) plane offsets -> colour agreement, colour correlation, each (K, G).
+        Points hidden by another object
+        (self.zbuf, its depth on a CELL grid of the tracking image) don't count as visible."""
+        P, nrm, rgb = o["P"], o["nrm"], o["cam_rgb"]
+        if npts and npts < len(P):
+            P, nrm, rgb = P[:npts], nrm[:npts], rgb[:npts]
+        h, w = img.shape[:2]
+        Pr = np.einsum("kij,mj->kmi", Rs, P)                           # (K, M, 3)
+        Nr = np.einsum("kij,mj->kmi", Rs, nrm)
+        T = o["c0"] + ds @ self.U                                      # (G, 3)
+        Xw = Pr[:, None] + T[None, :, None]                            # (K, G, M, 3)
+        uv, z = project(Xw, self.W2C, self.K, self.K1)
+        to_cam = self.C2W[:3, 3] - Xw
+        front = np.einsum("kmi,kgmi->kgm", Nr, to_cam) > -0.1 * np.linalg.norm(to_cam, axis=-1)
+        uv = np.clip(uv, -1e4, 1e4)                                    # points near the camera plane project to inf
+        ui, vi = np.rint(uv[..., 0]).astype(int), np.rint(uv[..., 1]).astype(int)
+        inside = (z > 0) & (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h) & front
+        sc = self.TW / w                                               # this image's pixels -> tracking pixels
+        cy, cx = np.clip((vi * sc / CELL).astype(int), 0, self.zbuf.shape[0] - 1), np.clip((ui * sc / CELL).astype(int), 0, self.zbuf.shape[1] - 1)
+        inside &= z < self.zbuf[cy, cx]
+        nfront = front.sum(-1)
+        pix = img[np.clip(vi, 0, h - 1), np.clip(ui, 0, w - 1)]        # (K, G, M, 3)
+        d2 = ((pix - rgb) ** 2).sum(-1)
+        wt = inside.astype(np.float32)
+        cnt = wt.sum(-1)
+        k = (np.exp(-d2 / (2 * SIGMA_C ** 2)) * wt).sum(-1) / np.maximum(cnt, 1)
+        # colour pattern: zero-mean correlation between the splat's colours and the pixels under them. Plain colour
+        # agreement alone also rewards look-alike patches (white paper for the mug, skin for BB-8's orange base).
+        w3, c = wt[..., None], np.maximum(cnt, 1)[..., None]
+        dx = pix - (pix * w3).sum(-2, keepdims=True) / c[..., None]
+        dy = rgb - (rgb * w3).sum(-2, keepdims=True) / c[..., None]
+        ncc = (dx * dy * w3).sum((-1, -2)) / np.sqrt((dx * dx * w3).sum((-1, -2)) * (dy * dy * w3).sum((-1, -2)) + 1e-9)
+        ok = (cnt > 30) & (cnt >= 0.6 * nfront)                       # mostly in the frame and not behind another object
+        return np.where(ok, k, 0.0), np.where(ok, ncc, -1.0)
+
+    def _search(self, o, img, img2, th0, d0, span, step, aspan, astep, npts=COARSE_POINTS):
+        """Coarse grid on the half-size image, then a fine pass on the full tracking image."""
+        ths = th0 + np.arange(-aspan, aspan + 1e-9, astep)
+        g = np.arange(-span, span + 1e-9, step) * o["ext"]
+        ds = d0 + np.stack(np.meshgrid(g, g, indexing="ij"), -1).reshape(-1, 2)
+        # two objects can't stand in the same place: drop offsets that overlap another object's footprint
+        me = o["c0"] @ self.U.T
+        for p in self.objs:
+            if p is not o:
+                gap = np.linalg.norm(me + ds - (p["c0"] @ self.U.T + p["d"]), axis=1)
+                ds = ds[gap > 0.8 * (o["r"] + p["r"])]
+        # and an object stands on the table: there must be table under it (the splat has a hole where it stood)
+        if len(ds):
+            ds = ds[self.table.query(me + ds)[0] < o["r"] + 0.1 * o["ext"]]
+        if not len(ds):
+            return th0, d0, 0.0, -1.0
+        half = np.diag([0.5, 0.5, 1.0])
+        K = self.K; self.K = half @ K
+        s = self._score(o, img2, rot_about(self.n, ths), ds, npts)[0]
+        s = s - MOTION_COST * (np.linalg.norm(ds - o["d"], axis=1)[None] / o["ext"] + np.abs(ths - o["th"])[:, None] / np.pi)
+        self.K = K
+        i, j = np.unravel_index(np.argmax(s), s.shape)
+        th, d = ths[i], ds[j]
+        f = step * o["ext"] / 2
+        ths = th + np.array([-astep / 2, 0, astep / 2])
+        ds = d + np.stack(np.meshgrid([-f, 0, f], [-f, 0, f], indexing="ij"), -1).reshape(-1, 2)
+        s, c = self._score(o, img, rot_about(self.n, ths), ds)
+        i, j = np.unravel_index(np.argmax(s), s.shape)
+        return ths[i], ds[j], float(s[i, j]), float(c[i, j])
+
+    def _zbuf(self, skip):
+        """Depth of the other objects' front surfaces, per CELL of the tracking image (inf where none)."""
+        zb = np.full((self.TH // CELL + 1, self.TW // CELL + 1), np.inf)
+        for p in self.objs:
+            if p is skip:
+                continue
+            M = self.raw_pose(p)
+            Xw = p["P"] @ rot_about(self.n, [p["th"]])[0].T + M[:3, 3]
+            uv, z = project(Xw, self.W2C, self.K, self.K1)
+            uv = np.clip(uv, -1e4, 1e4)
+            ui, vi = (uv[:, 0] / CELL).astype(int), (uv[:, 1] / CELL).astype(int)
+            ok = (z > 0) & (ui >= 0) & (ui < zb.shape[1]) & (vi >= 0) & (vi < zb.shape[0])
+            np.minimum.at(zb, (vi[ok], ui[ok]), z[ok])
+        # min filter: close the small gaps between splatted points
+        return cv2.erode(np.where(np.isinf(zb), 1e9, zb).astype(np.float32), np.ones((3, 3), np.uint8)).astype(float)
+
+    def _fit_color(self, img):
+        """Least-squares affine map from splat colours to this camera's colours, from the objects at rest."""
+        A, B = [], []
+        for o in self.objs:
+            Xw = o["P"] + o["c0"]
+            uv, z = project(Xw, self.W2C, self.K, self.K1)
+            to_cam = self.C2W[:3, 3] - Xw
+            front = (o["nrm"] * to_cam).sum(1) > 0.2 * np.linalg.norm(to_cam, axis=1)
+            uv = np.clip(uv, -1e4, 1e4)
+            ui, vi = np.rint(uv[:, 0]).astype(int), np.rint(uv[:, 1]).astype(int)
+            ok = front & (z > 0) & (ui >= 0) & (ui < self.TW) & (vi >= 0) & (vi < self.TH)
+            A.append(o["rgb"][ok]); B.append(img[vi[ok], ui[ok]])
+        A, B = np.vstack(A), np.vstack(B)
+        A1 = np.column_stack([A, np.ones(len(A))])
+        M = np.linalg.lstsq(A1, B, rcond=None)[0]
+        for _ in range(2):                                             # drop the worst matches, refit
+            r = np.linalg.norm(A1 @ M - B, axis=1)
+            keep = r < np.percentile(r, 70)
+            M = np.linalg.lstsq(A1[keep], B[keep], rcond=None)[0]
+        for o in self.objs:
+            o["cam_rgb"] = np.clip(np.column_stack([o["rgb"], np.ones(len(o["rgb"]))]) @ M, 0, 1).astype(np.float32)
+        self.color = M
 
     def step(self, jpeg: bytes) -> dict:
         """JPEG in, {id: 4x4 recentered ply -> splat frame} out."""
-        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-        if img is None:
-            return {o["id"]: self._pose(o, time.time()) for o in self.objs}
-        gray = cv2.cvtColor(cv2.resize(img, (self.TW, self.TH), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
         now = time.time()
+        if bgr is None:
+            return {o["id"]: self._pose(o, now) for o in self.objs}
+        small = cv2.resize(bgr, (self.TW, self.TH), interpolation=cv2.INTER_AREA)
+        img = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2RGB).astype(np.float32) / 255, (5, 5), 1.0)
+        img2 = cv2.resize(img, (self.TW // 2, self.TH // 2), interpolation=cv2.INTER_AREA)
+        first = self.color is None
+        if first:
+            self._fit_color(img)
         out = {}
         for o in self.objs:
-            if self.prev_gray is not None:
-                R, t, ok, _ = self.track_one_pnp(o["P"], o["ext"], self.prev_gray, gray, o["R"], o["t"])
-                if ok:
-                    o["R"], o["t"] = R, t
+            self.zbuf = self._zbuf(o)
+            if first:                                                  # snap the rest pose to the image, then remember its score
+                th, d, s, c = self._search(o, img, img2, 0.0, np.zeros(2), 0.15, 0.03, np.radians(10), np.radians(5))
+                o["th"], o["d"], o["ref"], o["cref"], o["s"], o["c"] = th, d, s, c, s, c
+            else:
+                kc, cc = (float(v[0, 0]) for v in self._score(o, img, rot_about(self.n, [o["th"]]), o["d"][None]))
+                if o["lost"] < LOST_AFTER:                                 # small search first: most frames nothing moves
+                    th, d, s, c = self._search(o, img, img2, o["th"], o["d"], 0.06, 0.03, np.radians(4), np.radians(4))
+                    if s < 0.95 * o["s"]:
+                        th, d, s, c = self._search(o, img, img2, o["th"], o["d"], 0.3, 0.06, np.radians(15), np.radians(5))
+                else:                                                  # wide search over the table and all headings
+                    th, d, s, c = self._search(o, img, img2, o["th"], o["d"], 1.5, 0.15, np.pi, np.radians(30), 250)
+                here = kc >= STAY * o["ref"]                           # it still looks like the object where it was
+                small = np.linalg.norm(d - o["d"]) < 0.08 * o["ext"] and abs(th - o["th"]) < np.radians(8)
+                # a candidate that keeps showing up in the same place for CONFIRM frames also counts (a plain object
+                # like the mug has little colour pattern to correlate; a passing arm doesn't stay put)
+                pc = o.get("cand")
+                same = pc is not None and np.linalg.norm(d - pc[1]) < 0.1 * o["ext"] and abs(th - pc[0]) < np.radians(15)
+                o["cand"] = (th, d, pc[2] + 1 if same else 1) if s >= MOVE_K * o["ref"] else None
+                strong = s >= MOVE_K * o["ref"] and (c >= MOVE_C * o["cref"] or o["cand"][2] >= CONFIRM)
+                if (here and small and s >= ACCEPT * o["ref"]) or (strong and (small or not here)):
+                    o["th"], o["d"], o["lost"], o["s"], o["c"] = th, d, 0, s, c
+                else:                                                  # covered (a hand) or not found: hold the last pose
+                    o["lost"] = 0 if here else o["lost"] + 1
+                o["dbg"] = (round(kc / o["ref"], 2), round(cc / max(o["cref"], 1e-6), 2), round(s / o["ref"], 2), round(c / max(o["cref"], 1e-6), 2))
             out[o["id"]] = self._pose(o, now)
-        self.prev_gray = gray
         return out
 
+    def raw_pose(self, o):
+        M = np.eye(4)
+        M[:3, :3] = rot_about(self.n, [o["th"]])[0] @ o["R0"]
+        M[:3, 3] = o["c0"] + o["d"] @ self.U
+        return M
+
     def _pose(self, o, now):
-        """Streaming version of smooth_sequence (One Euro on translation/extent and quaternion)."""
-        q = Rot.from_matrix(o["R"]).as_quat()
+        """One Euro smoothing (translation in object extents, quaternion), as in track_object_poses.smooth_sequence."""
+        M = self.raw_pose(o)
+        q = Rot.from_matrix(M[:3, :3]).as_quat()
         if o["q"] is not None and q @ o["q"] < 0:
             q = -q
         o["q"] = q
-        tf = o["ft"](o["t"] / o["ext"], now) * o["ext"]
+        tf = o["ft"](M[:3, 3] / o["ext"], now) * o["ext"]
         qf = o["fq"](q, now); qf = qf / np.linalg.norm(qf)
         M = np.eye(4); M[:3, :3] = Rot.from_quat(qf).as_matrix(); M[:3, 3] = tf
         return M.tolist()
