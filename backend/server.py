@@ -14,6 +14,10 @@ import time
 import zipfile
 from pathlib import Path
 
+import subprocess
+import sys
+import numpy as np
+
 import modal
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -43,6 +47,67 @@ job = {"stage": "idle", "progress": 0.0, "error": None, "objects": [], "warnings
        "call_id": None, "started": None, "timings": {}}
 lock = asyncio.Lock()
 
+DEFAULT_POSES_JSON = Path(
+    r"C:\Users\jason\Desktop\MyThings\College\CIS4810\cis-5810-pipeline"
+    r"\pythonviewer\scene\tracking\run_0-90s\poses.json"
+)
+
+DEFAULT_SCENE_DIR = Path(
+    r"C:\Users\jason\Desktop\MyThings\College\CIS4810\cis-5810-pipeline"
+    r"\pythonviewer\scene"
+)
+
+def resolve_scene_dir() -> Path:
+    z = current_zip()
+    if z and z.parent.exists():
+        return z.parent
+    return DEFAULT_SCENE_DIR
+
+VISER_PORT = int(os.environ.get("VISER_PORT", "8080"))
+viser_proc: subprocess.Popen | None = None
+viser_viewer = None
+
+def ensure_viser_started(scene_dir: Path | None = None, poses_path: Path = DEFAULT_POSES_JSON):
+    global viser_proc
+    if viser_proc is not None and viser_proc.poll() is None:
+        return
+
+    target_scene = scene_dir or resolve_scene_dir()
+    script_path = Path(__file__).resolve().with_name("test_viser_replay.py")
+    cmd = [
+        sys.executable,
+        str(script_path),
+        "--backend",
+        "http://127.0.0.1:8000",
+        "--port",
+        str(VISER_PORT),
+        "--scene",
+        str(target_scene),
+        "--poses",
+        str(poses_path),
+    ]
+
+    viser_proc = subprocess.Popen(cmd)
+
+
+def build_tracker_scene(scene_dir: Path | None) -> dict:
+    if not scene_dir or not scene_dir.exists():
+        return {"objects": [], "calib": None}
+    objs_file = scene_dir / "objects" / "objects.json"
+    calib_file = scene_dir / "live" / "camera_calib.json"
+    objs_data = json.loads(objs_file.read_text()) if objs_file.exists() else {"objects": []}
+    calib_data = json.loads(calib_file.read_text()) if calib_file.exists() else None
+    return {
+        "objects": objs_data.get("objects", []),
+        "calib": calib_data,
+    }
+
+
+def poses_4x4_to_wire(poses_4x4: dict[str, np.ndarray]) -> dict[str, list[float]]:
+    return {
+        obj_id: [float(x) for x in np.asarray(T, dtype=np.float64).reshape(16)]
+        for obj_id, T in poses_4x4.items()
+    }
 
 def safe_name(s, default="scene"):
     s = re.sub(r"[^A-Za-z0-9_-]+", "_", s or "").strip("_")[:64]
@@ -256,38 +321,45 @@ def get_scene():
 
 @app.websocket("/api/live")
 async def live(ws: WebSocket):
-    """Protocol in frontend/API.md. Tracking is in tracker.py."""
-    """Live tracking (API.md). STUB: replies to each frame with the objects' rest poses.
-
-    In:  {"type": "start"}, then one binary JPEG per message; the client waits for each reply.
-    Out: {"frame": k, "poses": {"<object id>": [16 floats, 4x4 row-major, splat frame]}, "fps": f}
-
-    TODO(live): load the scene once on "start": objects/objects.json (rest poses, recentered plys),
-                live/camera_calib.json (c2w, intrinsics at image_size_registered -> rescale to the frame size).
-    TODO(live): per frame: decode JPEG -> solve transformations using PnP -> poses in the splat frame.
-    TODO(live): append each reply to ~/scenes/<scene>/poses.json.
-    """
     await ws.accept()
-    if current is None:
-        await ws.close(1011, "no scene")
-        return
-    tracker = await asyncio.to_thread(Tracker, current)
-    log = (current["dir"] / "poses.json").open("a")
+    scene_dir = resolve_scene_dir()
+    tracker: Tracker | None = None
+
     k, t0 = 0, time.time()
     try:
         while True:
             msg = await ws.receive()
             if msg.get("type") == "websocket.disconnect":
                 break
+
+            if msg.get("text"):
+                try:
+                    data = json.loads(msg["text"])
+                except json.JSONDecodeError:
+                    data = {}
+                if data.get("type") == "start":
+                    scene_dir = resolve_scene_dir()
+                    ensure_viser_started(scene_dir, DEFAULT_POSES_JSON)
+                    tracker = Tracker(build_tracker_scene(scene_dir), DEFAULT_POSES_JSON)
+                continue
+
             if msg.get("bytes") is None:
                 continue
+
+            if tracker is None:
+                scene_dir = resolve_scene_dir()
+                tracker = Tracker(build_tracker_scene(scene_dir), DEFAULT_POSES_JSON)
+
             k += 1
-            poses = await asyncio.to_thread(tracker.step, msg["bytes"])
-            reply = {"frame": k, "poses": {i: [x for row in m for x in row] for i, m in poses.items()},
-                     "fps": round(k / max(time.time() - t0, 1e-6), 1)}
-            log.write(json.dumps(reply | {"t": round(time.time(), 3)}) + "\n")
-            await ws.send_json(reply)
+            poses_4x4 = tracker.step(msg["bytes"])
+
+            if viser_viewer is not None:
+                viser_viewer.update_poses(poses_4x4)
+
+            await ws.send_json({
+                "frame": k,
+                "poses": poses_4x4_to_wire(poses_4x4),
+                "fps": round(k / max(time.time() - t0, 1e-6), 1),
+            })
     except WebSocketDisconnect:
         pass
-    finally:
-        log.close()

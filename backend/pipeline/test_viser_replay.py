@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Standalone test script: loads background + recentered objects into Viser and replays poses.json."""
+"""Live Viser scene syncer: pulls scene.zip from backend (or local path) and tracks newest poses.json."""
+"""RUN by:
+
+"""
 import argparse
+import io
 import json
 import math
-import threading
+import shutil
+import tempfile
 import time
+import urllib.error
+import urllib.request
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +23,11 @@ import viser
 
 C0 = 0.28209479177387814
 
+
+DEFAULT_SCENE_PATH = (
+    r"C:\Users\jason\Desktop\MyThings\College\CIS4810\cis-5810-pipeline"
+    r"\pythonviewer\scene"
+)
 
 def sigmoid(x):
     return 1.0 / (1.0 + np.exp(-np.asarray(x, dtype=np.float64)))
@@ -70,6 +83,68 @@ def load_gaussians(path):
     return xyz, cov, rgb, op
 
 
+def fetch_and_extract_scene(backend_url: str, extract_dir: Path) -> Path:
+    url = backend_url.rstrip("/") + "/api/scene.zip"
+    with urllib.request.urlopen(url, timeout=15) as resp:
+        zip_bytes = resp.read()
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        for member in zf.infolist():
+            p = Path(member.filename)
+            if member.filename.startswith(("/", "\\")) or ".." in p.parts or ":" in member.filename:
+                raise ValueError(f"Unsafe path in scene.zip: {member.filename}")
+        zf.extractall(extract_dir)
+    return extract_dir
+
+
+def find_newest_poses_json(scene_dir: Path, explicit_poses: str) -> Path | None:
+    if explicit_poses:
+        p = Path(explicit_poses)
+        return p if p.exists() else None
+    candidates = []
+    direct = scene_dir / "poses.json"
+    if direct.exists():
+        candidates.append(direct)
+    candidates.extend(scene_dir.glob("**/poses.json"))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_mtime)
+
+
+def parse_latest_object_poses(data: dict, use_raw: bool = False) -> dict[str, np.ndarray]:
+    """Extract {object_id: (4, 4) float64} from either top-level `objects` or latest frame's `objects`."""
+    raw_objs = None
+    if isinstance(data.get("objects"), dict):
+        raw_objs = data["objects"]
+    elif isinstance(data.get("frames"), list) and data["frames"]:
+        last_frame = data["frames"][-1]
+        if isinstance(last_frame, dict) and isinstance(last_frame.get("objects"), dict):
+            raw_objs = last_frame["objects"]
+
+    if not raw_objs:
+        return {}
+
+    key = "pose_raw" if use_raw else "pose"
+    out: dict[str, np.ndarray] = {}
+    for obj_id, entry in raw_objs.items():
+        mat_data = None
+        if isinstance(entry, dict):
+            if key in entry:
+                mat_data = entry[key]
+            elif "pose" in entry:
+                mat_data = entry["pose"]
+            elif "pose_raw" in entry:
+                mat_data = entry["pose_raw"]
+        else:
+            mat_data = entry
+
+        if mat_data is not None:
+            arr = np.asarray(mat_data, dtype=np.float64)
+            if arr.size == 16:
+                out[obj_id] = arr.reshape(4, 4)
+    return out
+
+
 class LiveViserScene:
     def __init__(
         self,
@@ -100,6 +175,7 @@ class LiveViserScene:
             raise FileNotFoundError(f"Splat not found: {splat_path}")
         bx, bc, br, bo = load_gaussians(splat_path)
 
+        # Read strictly from objects/ (no fallback to recentered)
         obj_orig = []
         for obj_id in self.ids:
             m = self.objects_meta[obj_id]
@@ -120,7 +196,6 @@ class LiveViserScene:
         if len(keep) > max_bg:
             keep = np.sort(np.random.default_rng(3).choice(keep, max_bg, replace=False))
 
-        # Load object Gaussians directly from objects/ (no fallback to recentered)
         self.obj_g = {}
         for obj_id in self.ids:
             m = self.objects_meta[obj_id]
@@ -158,7 +233,6 @@ class LiveViserScene:
             client.camera.fov = self.fov_y
 
     def update_poses(self, poses_4x4: dict[str, np.ndarray]):
-        """Update object handles from {obj_id: (4, 4) matrix}."""
         with self.server.atomic():
             for obj_id, T in poses_4x4.items():
                 handle = self.handles.get(obj_id)
@@ -171,36 +245,50 @@ class LiveViserScene:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--scene", required=True)
-    ap.add_argument("--poses", required=True, help="Path to poses.json")
+    ap.add_argument("--backend", default="http://localhost:8000", help="FastAPI backend URL")
+    ap.add_argument("--scene", default="DEFAULT_SCENE_PATH", help="Optional local scene folder fallback if backend has no zip")
+    ap.add_argument("--poses", default="", help="Optional explicit path to poses.json")
     ap.add_argument("--host", default="localhost")
     ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--poll-interval", type=float, default=0.1, help="Seconds between poses.json checks")
     ap.add_argument("--raw", action="store_true")
     args = ap.parse_args()
 
-    run_data = json.loads(Path(args.poses).read_text())
-    meta = run_data.get("meta", {})
-    frames = run_data.get("frames", [])
-    fps = meta.get("fps_effective") or 10.0
-    key = "pose_raw" if args.raw else "pose"
-
-    viewer = LiveViserScene(Path(args.scene), host=args.host, port=args.port)
-    print(f"Viser test server running at http://{args.host}:{args.port}")
-
-    idx = 0
+    tmp_dir = Path(tempfile.mkdtemp(prefix="viser_scene_"))
     try:
+        try:
+            print(f"Fetching scene.zip from {args.backend}...")
+            scene_dir = fetch_and_extract_scene(args.backend, tmp_dir / "bundle")
+        except (urllib.error.URLError, zipfile.BadZipFile, ValueError) as exc:
+            if not args.scene:
+                raise RuntimeError(f"Could not fetch scene.zip from {args.backend}: {exc}") from exc
+            print(f"Backend zip unavailable ({exc}); using local --scene {args.scene}")
+            scene_dir = Path(args.scene)
+
+        viewer = LiveViserScene(scene_dir, host=args.host, port=args.port)
+        print(f"Viser live scene running at http://{args.host}:{args.port} (watching newest poses.json)")
+
+        last_signature = None
         while True:
-            if frames:
-                f = frames[idx % len(frames)]
-                poses_mats = {
-                    obj_id: np.asarray(obj_info[key], dtype=np.float64).reshape(4, 4)
-                    for obj_id, obj_info in f.get("objects", {}).items()
-                }
-                viewer.update_poses(poses_mats)
-                idx += 1
-            time.sleep(1.0 / max(fps, 1.0))
+            poses_file = find_newest_poses_json(scene_dir, args.poses)
+            if poses_file and poses_file.exists():
+                stat = poses_file.stat()
+                sig = (str(poses_file), stat.st_mtime_ns, stat.st_size)
+                if sig != last_signature:
+                    try:
+                        payload = json.loads(poses_file.read_text())
+                        obj_poses = parse_latest_object_poses(payload, use_raw=args.raw)
+                        if obj_poses:
+                            viewer.update_poses(obj_poses)
+                        last_signature = sig
+                    except json.JSONDecodeError:
+                        # File may still be mid-write; retry on next poll tick
+                        pass
+            time.sleep(max(args.poll_interval, 0.02))
     except KeyboardInterrupt:
-        viewer.server.stop()
+        pass
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

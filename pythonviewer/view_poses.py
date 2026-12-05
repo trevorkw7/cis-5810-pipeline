@@ -4,10 +4,10 @@
 Needs only: pip install viser numpy scipy plyfile opencv-python
 No GPU, no torch, no SAM 2, no tunnel. Download your scene bundle (and the tracking run) from Drive, then:
 
-command is: python view_poses.py --scene "C:\\Users\\jason\\Downloads\\scene"   
+command is: 
+python view_poses.py --scene C:/Users/jason/Desktop/MyThings/College/CIS4810/cis-5810-pipeline/pythonviewer/scene   
 
-    python view_poses.py --scene /path/to/scene_name --run /path/to/scene_name/tracking/run_0-10s
-    python view_poses.py --scene /path/to/scene_name --video test_video.mov
+    python view_poses.py --scene C:/Users/jason/Desktop/MyThings/College/CIS4810/cis-5810-pipeline/pythonviewer/scene --run C:/Users/jason/Desktop/MyThings/College/CIS4810/cis-5810-pipeline/pythonviewer/scene/tracking/run_0-90s
 
     Then open http://localhost:8080 (or http://<server-ip>:8080 with --host 0.0.0.0).
 """
@@ -106,7 +106,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--scene", required=True, help="scene bundle folder")
     ap.add_argument("--run", default="", help="tracking run folder or poses.json (default: most recent run)")
-    ap.add_argument("--video", default="C:\\Users\\jason\\Downloads\\scene\\testvideo.mov", help="local copy of the test video (default: path stored in poses.json)")
+    ap.add_argument("--video", default="C:/Users/jason/Desktop/MyThings/College/CIS4810/cis-5810-pipeline/pythonviewer/scene/testvideo.mov", help="local copy of the test video (default: path stored in poses.json)")
     ap.add_argument("--calib", default="live/camera_calib.json")
     ap.add_argument("--objects-dir", default="objects")
     ap.add_argument("--splat", default="splat.ply")

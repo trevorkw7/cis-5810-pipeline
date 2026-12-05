@@ -99,7 +99,7 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
             {devices.map((d, i) => <option key={d.deviceId} value={d.deviceId}>{d.label || `Camera ${i + 1}`}</option>)}
           </select>
         </label>
-        <button className="primary" disabled={tracking || !scene} onClick={() => setTracking(true)}>Start tracking</button>
+        <button className="primary" disabled={tracking} onClick={() => setTracking(true)}>Start tracking</button>
         <button disabled={!tracking} onClick={() => setTracking(false)}>Stop</button>
         <span className={`dot ${tracking ? 'on' : ''}`}>{tracking ? `${fps.toFixed(1)} fps` : 'idle'}</span>
       </div>
