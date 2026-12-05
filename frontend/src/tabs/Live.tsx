@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { clearScene, openLive, readScene, uploadScene, type Scene } from '../api'
+import { clearScene, openLive, readScene, uploadScene, type Mat4, type Scene } from '../api'
+import SplatView from '../SplatView'
 
 export default function Live({ scene, onScene }: { scene: Scene | null | undefined; onScene: (s: Scene | null) => void }) {
   const video = useRef<HTMLVideoElement>(null)
@@ -9,6 +10,7 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
   const [tracking, setTracking] = useState(false)
   const [fps, setFps] = useState(0)
   const [error, setError] = useState('')
+  const poses = useRef<Record<string, Mat4>>({})
 
   const clear = () =>
     clearScene()
@@ -61,16 +63,27 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
   useEffect(() => {
     if (!tracking) return
     const canvas = document.createElement('canvas')
-    const conn = openLive(r => setFps(r.fps), () => setTracking(false))
+    const conn = openLive(
+      r => {
+        poses.current = r.poses
+        setFps(r.fps)
+      },
+      () => setTracking(false),
+    )
     live.current = conn
     let raf = 0
+    let encoding = false // toBlob is async: don't queue a second frame before the first is sent
     const tick = () => {
       const v = video.current
-      if (v && v.videoWidth && conn.ready()) {
+      if (v && v.videoWidth && conn.ready() && !encoding) {
+        encoding = true
         canvas.width = v.videoWidth
         canvas.height = v.videoHeight
         canvas.getContext('2d')!.drawImage(v, 0, 0)
-        canvas.toBlob(b => b && conn.send(b), 'image/jpeg', 0.8)
+        canvas.toBlob(b => {
+          encoding = false
+          if (b && conn.ready()) conn.send(b)
+        }, 'image/jpeg', 0.8)
       }
       raf = requestAnimationFrame(tick)
     }
@@ -109,9 +122,13 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
           <video ref={video} autoPlay playsInline muted />
           {error && <p className="err">{error}</p>}
         </div>
-        <div className="pane placeholder">
-          <p>3D splat viewer</p>
-        </div>
+        {scene ? (
+          <SplatView scene={scene} poses={poses} />
+        ) : (
+          <div className="pane placeholder">
+            <p>3D splat viewer</p>
+          </div>
+        )}
       </div>
 
       <div className="grid">
