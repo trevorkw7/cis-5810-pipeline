@@ -3,3 +3,4 @@ proposal/splat/colmap/images/
 __pycache__/
 .ipynb_checkpoints/
 .DS_Store
+.venv/
