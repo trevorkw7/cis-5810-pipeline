@@ -7,10 +7,10 @@ type Tab = 'train' | 'live'
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('train')
-  const [scene, setScene] = useState<Scene | null>(null)
+  const [scene, setScene] = useState<Scene | null | undefined>(undefined) // undefined: still loading
   useEffect(() => {
     // the backend keeps the last trained scene; load it on startup if there is one
-    fetchScene().then(readScene).then(setScene).catch(() => {})
+    fetchScene().then(readScene).then(setScene).catch(() => setScene(null))
   }, [])
   return (
     <div className="app">
