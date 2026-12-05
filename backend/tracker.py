@@ -32,6 +32,7 @@ MOTION_COST = 0.15       # score penalty per object extent moved (prefer staying
 SMOOTH_MIN_CUTOFF, SMOOTH_BETA = 1.5, 1.0
 CHANGE = 0.08           # colour distance (0..1 RGB) from the first frame that counts as changed
 RELIGHT_EVERY = 5        # frames between exposure / white balance refits
+RING = 0.4               # re-find: how far outside the footprint (in radii) the silhouette check looks
 C0 = 0.28209479177387814  # SH degree-0 constant
 
 
@@ -233,7 +234,7 @@ class Tracker:
         ds = ds[keep]
         s = self._score(o, img2, rot_about(self.n, ths), ds, 200)[0]
         self.K = K
-        best = (o["th"], o["d"], 0.0, -1.0)
+        best, best_fit = (o["th"], o["d"], 0.0, -1.0), -np.inf
         for _ in range(4):                                             # the best few, at least a footprint apart
             i, j = np.unravel_index(np.argmax(s), s.shape)
             if s[i, j] <= 0:
@@ -244,10 +245,22 @@ class Tracker:
                 if r2[2] <= r[2] + 1e-4:
                     break
                 r = r2
-            if r[2] > best[2]:
-                best = r
+            # a pose further along the viewing ray projects smaller, inside the object's real image, and matches as
+            # well: the points just outside the silhouette must not look like the object
+            fit = r[2] - self._ring(o, img, r[0], r[1])
+            if r[2] > 0 and fit > best_fit:
+                best, best_fit = r, fit
             s[:, np.linalg.norm(ds - ds[j], axis=1) < 1.5 * o["r"]] = 0
         return best
+
+    def _ring(self, o, img, th, d):
+        """Colour agreement of the object's colours with the pixels just outside its silhouette at this pose."""
+        P, nrm = o["P"], o["nrm"]
+        o["P"] = P + nrm * RING * o["r"]
+        try:
+            return float(self._score(o, img, rot_about(self.n, [th]), d[None])[0][0, 0])
+        finally:
+            o["P"] = P
 
     def _feasible(self, o, ds):
         """Drop plane offsets where the object would overlap another object or stand off the table."""
