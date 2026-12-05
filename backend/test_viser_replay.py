@@ -16,10 +16,10 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
+import viser
 from plyfile import PlyData
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation as Rot
-import viser
 
 C0 = 0.28209479177387814
 
@@ -246,7 +246,7 @@ class LiveViserScene:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", default="http://localhost:8000", help="FastAPI backend URL")
-    ap.add_argument("--scene", default="DEFAULT_SCENE_PATH", help="Optional local scene folder fallback if backend has no zip")
+    ap.add_argument("--scene", default=DEFAULT_SCENE_PATH, help="Optional local scene folder fallback if backend has no zip")
     ap.add_argument("--poses", default="", help="Optional explicit path to poses.json")
     ap.add_argument("--host", default="localhost")
     ap.add_argument("--port", type=int, default=8080)

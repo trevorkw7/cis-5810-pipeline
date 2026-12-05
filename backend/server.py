@@ -10,19 +10,29 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path
 
-import subprocess
-import sys
-import numpy as np
+try:
+    import modal
+except ImportError:
+    modal = None
 
-import modal
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+import numpy as np
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-
 from tracker import Tracker
 
 SCENES = Path(os.environ.get("SCENES_DIR", "~/scenes")).expanduser()
@@ -74,6 +84,10 @@ def ensure_viser_started(scene_dir: Path | None = None, poses_path: Path = DEFAU
 
     target_scene = scene_dir or resolve_scene_dir()
     script_path = Path(__file__).resolve().with_name("test_viser_replay.py")
+    if not script_path.exists():
+        print(f"[live] test_viser_replay.py not found at {script_path}")
+        return
+
     cmd = [
         sys.executable,
         str(script_path),
@@ -86,8 +100,10 @@ def ensure_viser_started(scene_dir: Path | None = None, poses_path: Path = DEFAU
         "--poses",
         str(poses_path),
     ]
-
-    viser_proc = subprocess.Popen(cmd)
+    try:
+        viser_proc = subprocess.Popen(cmd)
+    except Exception as exc:
+        print(f"[live] failed to start Viser subprocess: {exc}")
 
 
 def build_tracker_scene(scene_dir: Path | None) -> dict:
@@ -233,6 +249,10 @@ async def post_train(video: UploadFile = File(...), prompts: str = Form(...), st
 
 
 async def run_job(path: Path, prompts, name, steps):
+    if modal is None:
+        job.update(error="RuntimeError: modal is not installed; training is disabled until modal is installed")
+        path.unlink(missing_ok=True)
+        return
     async with lock:
         try:
             fn = modal.Function.from_name(APP_NAME, "train")

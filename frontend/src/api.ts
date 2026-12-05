@@ -60,9 +60,12 @@ export function clearScene() {
   return fetch(`${API_BASE}/api/scene`, { method: 'DELETE' }).then(ok)
 }
 
-export function fetchScene(): Promise<Blob> {
+export async function fetchScene(): Promise<Blob | null> {
   // no-store: the file has Last-Modified, so the browser would otherwise reuse an old scene
-  return fetch(`${API_BASE}/api/scene.zip`, { cache: 'no-store' }).then(ok).then(r => r.blob())
+  const res = await fetch(`${API_BASE}/api/scene.zip`, { cache: 'no-store' })
+  if (res.status === 404) return null
+  await ok(res)
+  return res.blob()
 }
 
 export async function readScene(data: Blob): Promise<Scene> {
