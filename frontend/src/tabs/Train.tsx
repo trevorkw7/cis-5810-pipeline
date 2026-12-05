@@ -3,7 +3,7 @@ import { API_BASE, STAGES, clearScene, fetchScene, getTrain, readScene, startTra
 
 const mb = (b: Blob) => `${(b.size / 1e6).toFixed(1)} MB`
 
-export default function Train({ scene, onScene }: { scene: Scene | null; onScene: (s: Scene | null) => void }) {
+export default function Train({ scene, onScene }: { scene: Scene | null | undefined; onScene: (s: Scene | null) => void }) {
   const [video, setVideo] = useState<File | null>(null)
   const [prompts, setPrompts] = useState<string[]>([])
   const [draft, setDraft] = useState('')
@@ -117,7 +117,9 @@ export default function Train({ scene, onScene }: { scene: Scene | null; onScene
           ))}
         </ol>
         {error && <p className="err">{error}</p>}
-        {status?.warnings?.map(w => <p key={w} className="err">⚠ {w}</p>)}
+        {!!status?.warnings?.length && (
+          <ul className="warnings">{status.warnings.map(w => <li key={w}>{w}</li>)}</ul>
+        )}
       </section>
 
       <section className="card">
@@ -137,7 +139,7 @@ export default function Train({ scene, onScene }: { scene: Scene | null; onScene
             </li>
           </ul>
         ) : (
-          <p className="muted">No scene yet</p>
+          <p className="muted">{scene === undefined ? 'Loading scene…' : 'No scene yet'}</p>
         )}
       </section>
     </div>

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# notebooks/splat_to_train_midterm_report_demo.ipynb, cell "%%writefile /content/detect_prompts.py"
 """Text-prompt detection: photos + prompts -> detections JSON for splat_mask_voting.py.
 No API key and no training: YOLOE (open vocabulary, MobileCLIP text encoder) turns each prompt into a detector.
 Output format matches the Roboflow cache: {"images/f_001.jpg": [{"class","conf","box":[x0,y0,x1,y1]}]}"""

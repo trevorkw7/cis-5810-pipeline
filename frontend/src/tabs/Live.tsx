@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { clearScene, openLive, readScene, uploadScene, type Scene } from '../api'
 
-export default function Live({ scene, onScene }: { scene: Scene | null; onScene: (s: Scene | null) => void }) {
+export default function Live({ scene, onScene }: { scene: Scene | null | undefined; onScene: (s: Scene | null) => void }) {
   const video = useRef<HTMLVideoElement>(null)
   const live = useRef<ReturnType<typeof openLive> | null>(null)
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
@@ -142,7 +142,7 @@ export default function Live({ scene, onScene }: { scene: Scene | null; onScene:
               </p>
             </>
           ) : (
-            <p className="muted">No scene. Train one or load a zip.</p>
+            <p className="muted">{scene === undefined ? 'Loading scene…' : 'No scene. Train one or load a zip.'}</p>
           )}
         </section>
 

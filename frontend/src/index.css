@@ -75,3 +75,5 @@ progress { width: 100%; }
 .classes td:first-child { width: 30%; font-weight: 600; }
 .chip.plain { padding: 2px 10px; font-family: ui-monospace, monospace; font-size: 12px; }
 .ok { color: #1a9e4b; }
+.warnings { color: var(--muted); font-size: 12px; padding-left: 16px; margin: 12px 0 0; }
+.warnings li { margin-bottom: 4px; }

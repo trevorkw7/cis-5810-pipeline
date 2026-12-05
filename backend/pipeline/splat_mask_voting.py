@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# notebooks/splat_to_train_midterm_report_demo.ipynb, cell "%%writefile /content/splat_mask_voting.py"; notebooks/noise_reduce__splat_mask_voting.ipynb, cell "%%writefile splat_mask_voting.py"
 """
 splat_mask_voting.py  --  label the Gaussians of a splat by voting with 2D masks.
 

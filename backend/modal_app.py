@@ -1,21 +1,11 @@
-"""Scan-to-splat on Modal: one phone video + text prompts -> splat -> background.ply + per-object plys.
+"""Scan-to-splat on Modal: orbit video + text prompts -> splat -> background.ply + per-object plys -> scene.zip.
 
-Port of notebooks/splat_to_train_midterm_report_demo.ipynb. Stages, each cached on the Modal Volume under /vol/scenes/<scene>/:
-  frames  video -> NUM_FRAMES sharpest frames                (ffmpeg + Laplacian variance)
-  colmap  ns-process-data images (COLMAP, sequential)        -> proc/
-  train   ns-train splatfacto + ns-export gaussian-splat     -> splat/s<steps>_d<downscale>/splat.ply
-  detect  YOLOE open-vocabulary boxes per prompt             -> det/<hash>/detections.json
-  vote    MobileSAM masks voted onto the splat + DBSCAN      -> result/<hash>/
-From the Mac backend:
-  train = modal.Function.from_name("cis5810-scan", "train")
-  call = train.spawn(video_bytes, {"mug": "white mug"}, 7000, "demo")   # returns at once
-  modal.Dict.from_name("cis5810-progress").get(call.object_id)     # {stage, stage_index, pct, msg, ...}
-  r = call.get()                                                   # r["zip"] = scene.zip bytes, r["warnings"]
-A stage reruns only when its inputs change (or rerun_from names it or an earlier stage).
+Pieced together from notebooks/splat_to_train_midterm_report_demo.ipynb, notebooks/camera_registration.ipynb
+and proposal/splat/splatfacto_colab.ipynb. Stages are cached on the Modal Volume under /vol/scenes/<scene>/ and
+rerun only when their inputs change: tail (still ending) -> frames -> colmap -> train -> calib -> detect -> vote.
 
   modal deploy modal_app.py
-  modal run modal_app.py --video ~/IMG_5571.MOV --prompts '{"mug":"white mug"}' --scene img5571
-      -> ~/scenes/img5571.zip (background.ply, objects/, live/camera_calib.json) for the web app's Live tab
+  modal run modal_app.py --video ~/IMG_5571.MOV --prompts '["white mug"]' --scene img5571   # -> ~/scenes/img5571.zip
 """
 import hashlib
 import json
@@ -29,7 +19,9 @@ VOL = "/vol"
 WEIGHTS = "/root/weights"
 PIPE = "/root/pipeline"
 STAGES = ["frames", "colmap", "train", "calib", "detect", "vote"]
+NUM_FRAMES, DOWNSCALE, TAG_SIZE = 60, 2, 0.1   # TAG_SIZE: AprilTag black square side, meters
 
+# proposal/splat/splatfacto_colab.ipynb, cell "Install Nerfstudio and Dependencies"; notebooks/splat_to_train_midterm_report_demo.ipynb, cell "1. Gaussian splat"
 image = (
     modal.Image.from_registry("nvidia/cuda:12.1.1-devel-ubuntu22.04", add_python="3.11")
     .apt_install("git", "ffmpeg", "colmap", "wget", "libgl1", "libglib2.0-0", "build-essential", "g++", "clang", "cmake", "ninja-build")
@@ -97,7 +89,7 @@ def _sh(cmd, log=None, cwd=None):
 
 
 class Stage:
-    def __init__(self, path, fp, force):
+    def __init__(self, path, fp, force=False):
         self.path, self.fp, self.force = path, fp, force
 
     def done(self):
@@ -110,20 +102,9 @@ class Stage:
 
 
 @app.function(gpu="L4", cpu=8, memory=32768, timeout=3 * 3600, volumes={VOL: vol})
-def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = None,
-          downscale: int = 2, num_frames: int = 60, rerun_from: str = None, vote_args: str = "",
-          tag_size: float = 0.1, calib_window: str = "", return_files: bool = True):
-    """Run (or resume) the pipeline. Returns {scene, zip: scene.zip bytes, report, warnings, timings}.
-
-    video       raw video bytes; may be None to reuse the scene's stored video
-    prompts     {"name": "text prompt"} or ["text prompt", ...]
-    scene       cache key; default = hash of the video
-    rerun_from  force this stage and everything after it: frames|colmap|train|detect|vote
-    vote_args   extra flags for splat_mask_voting.py, e.g. "--thresh 0.4"
-    tag_size    AprilTag (36h11) black-square side in meters, for meters_per_unit
-    calib_window "start,end" seconds: use this stretch for the live camera instead of the auto-detected
-                still ending (training frames are not changed). For testing or a failed detection.
-    """
+def train(video: bytes, prompts, steps: int = 7000, scene: str = None):
+    """Run (or resume) the pipeline. prompts: ["white mug", ...] or {"mug": "white mug"}.
+    Returns {scene, zip: scene.zip bytes, report, warnings, timings}."""
     import glob
     import shutil
 
@@ -133,23 +114,15 @@ def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = Non
     prompts = _norm_prompts(prompts or {})
     if not prompts:
         raise ValueError("give at least one prompt")
-    if video is not None:
-        scene = scene or "s_" + hashlib.sha1(video).hexdigest()[:12]
-    if not scene:
-        raise ValueError("give video bytes or the scene name of an earlier run")
+    sha = hashlib.sha1(video).hexdigest()
+    scene = scene or "s_" + sha[:12]
     S = f"{VOL}/scenes/{scene}"
     os.makedirs(S, exist_ok=True)
     vid = f"{S}/video.mov"
-    if video is not None:
-        sha = hashlib.sha1(video).hexdigest()
-        if not (os.path.exists(f"{S}/video.sha1") and open(f"{S}/video.sha1").read() == sha):
-            open(vid, "wb").write(video)
-            open(f"{S}/video.sha1", "w").write(sha)
-            vol.commit()
-    if not os.path.exists(vid):
-        raise FileNotFoundError(f"scene {scene} has no stored video; pass video bytes")
-    sha = open(f"{S}/video.sha1").read()
-    force = set(STAGES[STAGES.index(rerun_from):]) if rerun_from else set()
+    if not (os.path.exists(f"{S}/video.sha1") and open(f"{S}/video.sha1").read() == sha):
+        open(vid, "wb").write(video)
+        open(f"{S}/video.sha1", "w").write(sha)
+        vol.commit()
     T, warnings = {}, []
 
     # ---------------------------------------------------------------- 0. still tail = live camera view
@@ -157,70 +130,58 @@ def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = Non
     # Find that still ending: it is kept out of training and used to register the live camera.
     t = time.time()
     _progress("tail", 0, "finding the still ending")
-    st = Stage(f"{S}/tail", _h(sha, "tail-v2", calib_window), "frames" in force)
+    st = Stage(f"{S}/tail", _h(sha, "tail-v2", ""))
     if not st.done():
         shutil.rmtree(st.path, ignore_errors=True)
         os.makedirs(st.path)
-        if calib_window:
-            a_, b_ = (float(x) for x in calib_window.split(","))
-            info = {"start_s": a_, "end_s": b_, "manual": True}
-        else:
-            info = _find_still_tail(vid)
-            if not info:  # fallback: the last moment of the video (handheld test scans), flagged in warnings
-                import subprocess
-                d = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                                   "-of", "csv=p=0", vid]))
-                info = {"start_s": max(d - 0.6, 0.0), "end_s": d, "manual": True, "fallback": True}
-        if info:
-            _sh(["ffmpeg", "-loglevel", "error", "-ss", f"{info['start_s'] + 0.2:.2f}", "-to",
-                 f"{info['end_s'] - 0.1:.2f}", "-i", vid, "-vf",
-                 f"fps={12 / max(info['end_s'] - info['start_s'] - 0.3, 0.5):.3f},"
-                 "scale=1920:1920:force_original_aspect_ratio=decrease:force_divisible_by=2",
-                 "-q:v", "2", f"{st.path}/t_%03d.jpg"])
-            info["n_frames"] = len(glob.glob(f"{st.path}/t_*.jpg"))
-        json.dump(info or {}, open(f"{st.path}/tail.json", "w"))
+        info = _find_still_tail(vid)
+        if not info:  # handheld test scans: use the last 0.6 s
+            d = _duration(vid)
+            info = {"start_s": max(d - 0.6, 0.0), "end_s": d, "manual": True, "fallback": True}
+        _sh(["ffmpeg", "-loglevel", "error", "-ss", f"{info['start_s'] + 0.2:.2f}", "-to",
+             f"{info['end_s'] - 0.1:.2f}", "-i", vid, "-vf",
+             f"fps={12 / max(info['end_s'] - info['start_s'] - 0.3, 0.5):.3f},"
+             "scale=1920:1920:force_original_aspect_ratio=decrease:force_divisible_by=2",
+             "-q:v", "2", f"{st.path}/t_%03d.jpg"])
+        info["n_frames"] = len(glob.glob(f"{st.path}/t_*.jpg"))
+        json.dump(info, open(f"{st.path}/tail.json", "w"))
         st.mark()
         T["tail"] = time.time() - t
     tail = json.load(open(f"{st.path}/tail.json"))
     tail_dir = st.path
     if tail.get("fallback"):
-        warnings.append("no still ending found in the video (hold the phone still on the tripod for 3-5 s "
-                        "at the end), so the camera calibration uses the last moment of the video instead.")
+        warnings.append("no still ending, calibrated from the last 0.6 s")
 
     # ---------------------------------------------------------------- 1. frames
+    # notebooks/camera_registration.ipynb, cell "3. Pick sharp empty-scene frames"
     t = time.time()
     _progress("frames", 0, "starting")
-    orbit_end = tail["start_s"] if tail and not tail.get("manual") else None
-    st = Stage(f"{S}/frames", _h(sha, num_frames, orbit_end) if orbit_end else _h(sha, num_frames),
-               "frames" in force)
+    orbit_end = None if tail.get("manual") else tail["start_s"]
+    st = Stage(f"{S}/frames", _h(sha, NUM_FRAMES, orbit_end) if orbit_end else _h(sha, NUM_FRAMES))
     if not st.done():
         import cv2
-        import subprocess
         shutil.rmtree(st.path, ignore_errors=True)
         cand = "/tmp/cand"
         shutil.rmtree(cand, ignore_errors=True)
         os.makedirs(cand)
         os.makedirs(st.path)
-        dur = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                             "-of", "csv=p=0", vid]))
-        if orbit_end:
-            dur = max(orbit_end - 0.5, 1.0)
+        dur = max(orbit_end - 0.5, 1.0) if orbit_end else _duration(vid)
         _sh(["ffmpeg", "-loglevel", "error", "-i", vid, "-t", f"{dur:.2f}", "-vf",
-             f"fps={4 * num_frames / dur},scale=1920:1920:force_original_aspect_ratio=decrease:force_divisible_by=2",
+             f"fps={4 * NUM_FRAMES / dur},scale=1920:1920:force_original_aspect_ratio=decrease:force_divisible_by=2",
              "-q:v", "2", f"{cand}/c_%05d.jpg"])
         cs = sorted(glob.glob(f"{cand}/*.jpg"))
         sharp = [cv2.Laplacian(cv2.imread(p, 0), cv2.CV_64F).var() for p in cs]
-        for i, b in enumerate(np.array_split(np.arange(len(cs)), num_frames)):
+        for i, b in enumerate(np.array_split(np.arange(len(cs)), NUM_FRAMES)):
             shutil.copy(cs[b[np.argmax([sharp[j] for j in b])]], f"{st.path}/f_{i + 1:04d}.jpg")
-        print(f"[frames] {dur:.0f}s of orbit, {len(cs)} candidates -> {num_frames} frames")
+        print(f"[frames] {dur:.0f}s of orbit, {len(cs)} candidates -> {NUM_FRAMES} frames")
         st.mark()
         T["frames"] = time.time() - t
 
     # ---------------------------------------------------------------- 2. colmap
+    # notebooks/camera_registration.ipynb, cell "4. SfM on training images + video frames"
     t = time.time()
     _progress("colmap", 0, "starting")
-    st = Stage(f"{S}/proc", _h(st.fp, "colmap-seq-v1"),
-               "colmap" in force or "frames" in T)
+    st = Stage(f"{S}/proc", _h(st.fp, "colmap-seq-v1"), "frames" in T)
     if not st.done():
         work = "/tmp/proc"
         shutil.rmtree(work, ignore_errors=True)
@@ -235,14 +196,15 @@ def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = Non
     proc = st.path
     tj = json.load(open(f"{proc}/transforms.json"))
     n_reg = len(tj["frames"])
-    if n_reg < 0.8 * num_frames:
-        warnings.append(f"COLMAP registered only {n_reg}/{num_frames} frames: rescan slower, with more texture/overlap.")
+    if n_reg < 0.8 * NUM_FRAMES:
+        warnings.append(f"{n_reg}/{NUM_FRAMES} frames registered")
     colmap_fp = st.fp
 
     # ---------------------------------------------------------------- 3. train + export
+    # proposal/splat/splatfacto_colab.ipynb, cells "Start Training", "Export Splat"; notebooks/splat_to_train_midterm_report_demo.ipynb, cell "1. Gaussian splat"
     t = time.time()
     _progress("train", 0, "starting")
-    st = Stage(f"{S}/splat/s{steps}_d{downscale}", _h(colmap_fp, steps, downscale), "train" in force or "colmap" in T)
+    st = Stage(f"{S}/splat/s{steps}_d{DOWNSCALE}", _h(colmap_fp, steps, DOWNSCALE), "colmap" in T)
     if not st.done():
         local = "/tmp/proc_local"
         shutil.rmtree(local, ignore_errors=True)
@@ -251,7 +213,7 @@ def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = Non
         _tail_train("/tmp/train.log", steps)
         _sh(["ns-train", "splatfacto", "--data", local, "--output-dir", "/tmp/outputs",
              "--max-num-iterations", str(steps), "--viewer.quit-on-train-completion", "True",
-             "--vis", "tensorboard", "nerfstudio-data", "--downscale-factor", str(downscale),
+             "--vis", "tensorboard", "nerfstudio-data", "--downscale-factor", str(DOWNSCALE),
              "--eval-mode", "all"], log="/tmp/train.log")
         T["train"] = time.time() - t
         t2 = time.time()
@@ -267,36 +229,35 @@ def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = Non
     n_gauss = PlyData.read(f"{splat_dir}/splat.ply")["vertex"].count
 
     # ---------------------------------------------------------------- 3b. live camera calibration
+    # notebooks/camera_registration.ipynb, cells "1. Load transforms" to "7. Write camera_calib.json"
     t = time.time()
     calib = None
-    if tail:
-        _progress("calib", 0, "registering the live camera")
-        st = Stage(f"{splat_dir}/calib", _h(train_fp, tail, tag_size, "reg-v1"),
-                   "calib" in force or "train" in T)
-        if not st.done():
-            shutil.rmtree(st.path, ignore_errors=True)
-            os.makedirs(st.path)
-            try:
-                _sh(["python", f"{PIPE}/register_camera.py", "--proc", proc, "--splat-dir", splat_dir,
-                     "--frames", tail_dir, "--out", f"{st.path}/camera_calib.json", "--tag-size", str(tag_size),
-                     "--source", f"video still ending {tail['start_s']:.1f}-{tail['end_s']:.1f} s"],
-                    log=f"{st.path}/register.log")
-            except RuntimeError as e:
-                print(e)
-            st.mark()
-            T["calib"] = time.time() - t
-        if os.path.exists(f"{st.path}/camera_calib.json"):
-            calib = f"{st.path}/camera_calib.json"
-            warnings += json.load(open(calib)).get("warnings", [])
-        else:
-            warnings.append("live camera calibration failed (the still ending did not register into the scan); "
-                            "see register.log.")
+    _progress("calib", 0, "registering the live camera")
+    st = Stage(f"{splat_dir}/calib", _h(train_fp, tail, TAG_SIZE, "reg-v2"), "train" in T)
+    if not st.done():
+        shutil.rmtree(st.path, ignore_errors=True)
+        os.makedirs(st.path)
+        try:
+            _sh(["python", f"{PIPE}/register_camera.py", "--proc", proc, "--splat-dir", splat_dir,
+                 "--frames", tail_dir, "--out", f"{st.path}/camera_calib.json", "--tag-size", str(TAG_SIZE),
+                 "--source", f"video still ending {tail['start_s']:.1f}-{tail['end_s']:.1f} s"],
+                log=f"{st.path}/register.log")
+        except RuntimeError as e:
+            print(e)
+        st.mark()
+        T["calib"] = time.time() - t
+    if os.path.exists(f"{st.path}/camera_calib.json"):
+        calib = f"{st.path}/camera_calib.json"
+        warnings += json.load(open(calib)).get("warnings", [])
+    else:
+        warnings.append("camera calibration failed")
 
     # ---------------------------------------------------------------- 4. detect
+    # notebooks/splat_to_train_midterm_report_demo.ipynb, cell "2. Text prompts → detections (YOLOE, no API key)"
     t = time.time()
     pj = json.dumps(prompts, sort_keys=True)
     _progress("detect", 0, "starting")
-    st = Stage(f"{S}/det/{_h(colmap_fp, pj)}", _h(colmap_fp, pj, "yoloe-11s-v1"), "detect" in force or "colmap" in T)
+    st = Stage(f"{S}/det/{_h(colmap_fp, pj)}", _h(colmap_fp, pj, "yoloe-11s-v1"), "colmap" in T)
     if not st.done():
         os.makedirs(st.path, exist_ok=True)
         _sh(["python", f"{PIPE}/detect_prompts.py", "--root", proc, "--prompts", pj, "--conf", "0.1",
@@ -309,17 +270,18 @@ def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = Non
     det_fp = st.fp
 
     # ---------------------------------------------------------------- 5. vote + bundle
+    # notebooks/splat_to_train_midterm_report_demo.ipynb, cell "3. SAM masks → 3D vote on the new splat → per-object PLYs"
     t = time.time()
     _progress("vote", 0, "starting")
     cfp = open(calib).read() if calib else ""
-    st = Stage(f"{S}/result/{_h(train_fp, det_fp, vote_args)}", _h(train_fp, det_fp, vote_args, cfp, "vote-v3"),
-               "vote" in force or "train" in T or "detect" in T or "calib" in T)
+    st = Stage(f"{S}/result/{_h(train_fp, det_fp, '')}", _h(train_fp, det_fp, "", cfp, "vote-v3"),
+               "train" in T or "detect" in T or "calib" in T)
     if not st.done():
         shutil.rmtree(st.path, ignore_errors=True)
         os.makedirs(st.path)
         _sh(f"python {PIPE}/splat_mask_voting.py --root {proc} --splat {splat_dir}/splat.ply "
             f"--out /tmp/voted --dataparser {splat_dir}/dataparser_transforms.json --detections {det} "
-            f"--mask-mode sam --sam-weights {WEIGHTS}/mobile_sam.pt {vote_args}",
+            f"--mask-mode sam --sam-weights {WEIGHTS}/mobile_sam.pt",
             log="/tmp/vote.log", cwd=WEIGHTS)
         _bundle("/tmp/voted", st.path, calib)
         shutil.copy("/tmp/vote.log", st.path)
@@ -329,54 +291,36 @@ def train(video: bytes = None, prompts=None, steps: int = 7000, scene: str = Non
 
     # ---------------------------------------------------------------- report
     inst = json.load(open(f"{res}/instances.json"))
-    dets = json.load(open(det))
     report = {"scene": scene, "frames_registered": n_reg, "n_gaussians": int(n_gauss), "steps": steps,
-              "downscale": downscale, "frac_seen": inst.get("frac_seen"), "prompts": {}}
+              "objects": {i["name"]: i["n_gaussians"] for i in inst["instances"]}}
     for name, text in prompts.items():
-        views = sum(any(d["class"] == name for d in v) for v in dets.values())
-        c = inst.get("classes", {}).get(name, {})
-        objs = [i for i in inst["instances"] if i["class"] == name]
-        report["prompts"][name] = {"prompt": text, "views_detected": views, "seed_votes": c.get("seed_votes", 0),
-                                   "relaxed": c.get("relaxed", False),
-                                   "objects": {i["name"]: i["n_gaussians"] for i in objs}}
-        if views == 0:
-            warnings.append(f"'{name}': never detected (prompt \"{text}\"). Try a different prompt, "
-                            "or check the object is clearly in the video.")
-        elif not objs:
-            warnings.append(f"'{name}': detected in {views}/{n_reg} frames but only {c.get('seed_votes', 0)} "
-                            "Gaussians voted for it, so no object was extracted. Train longer (more steps, "
-                            "downscale 1) or rescan with more views of it.")
-        else:
-            if views < 5:
-                warnings.append(f"'{name}': detected in only {views} frames; the object may be incomplete.")
-            if max(i["n_gaussians"] for i in objs) < 500 or c.get("relaxed"):
-                warnings.append(f"'{name}': weak result ({max(i['n_gaussians'] for i in objs)} Gaussians"
-                                + (", vote cutoff relaxed" if c.get("relaxed") else "")
-                                + "); check it in the viewer.")
-    if (inst.get("frac_seen") or 1) < 0.4:
-        warnings.append(f"only {inst['frac_seen']:.0%} of Gaussians are seen in 3+ frames: the splat has "
-                        "many floaters or the scan has thin coverage.")
+        if not any(i["class"] == name for i in inst["instances"]):
+            warnings.append(f"{text}: not found")
     report["warnings"] = warnings
     report["timings_s"] = {k: round(v, 1) for k, v in T.items()}
     json.dump(report, open(f"{res}/report.json", "w"), indent=2)
     vol.commit()
-    for w in warnings:
-        print("WARNING:", w)
-    print(json.dumps(report["timings_s"]))
+    print(json.dumps(report, indent=1))
 
     # scene.zip = the notebook's step-6 bundle, for the web app's Live tab
     import zipfile
     zpath = f"{res}/scene.zip"
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
         z.write(f"{res}/background.ply", "background.ply")
-        for p in sorted(glob.glob(f"{res}/objects/**/*", recursive=True)) + [f"{res}/live/camera_calib.json", f"{res}/live/calib_overlay.jpg",
-                                                                              f"{res}/report.json"]:
+        for p in sorted(glob.glob(f"{res}/objects/**/*", recursive=True)) + [
+                f"{res}/live/camera_calib.json", f"{res}/live/calib_overlay.jpg", f"{res}/report.json"]:
             if os.path.isfile(p):
                 z.write(p, os.path.relpath(p, res))
     vol.commit()
     _progress("done", 100, "; ".join(warnings) or "ok", warnings=warnings, scene=scene)
-    return {"scene": scene, "result_dir": res, "zip": open(zpath, "rb").read() if return_files else None,
-            "report": report, "warnings": warnings, "timings": report["timings_s"]}
+    return {"scene": scene, "zip": open(zpath, "rb").read(), "report": report, "warnings": warnings,
+            "timings": report["timings_s"]}
+
+
+def _duration(vid):
+    import subprocess
+    return float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                          "-of", "csv=p=0", vid]))
 
 
 def _tail_train(log, steps):
@@ -441,6 +385,7 @@ def _find_still_tail(vid, fps=5.0, still_px=0.6, min_s=1.5, end_slack_s=3.0):
     return {"start_s": round(start_s, 2), "end_s": round(end_s, 2), "motion_px": float(np.median(mot[j:i + 1]))}
 
 
+# notebooks/camera_registration.ipynb, cell "8. Generate objects.json"
 def _bundle(voted, out, calib):
     """background.ply, objects/*.ply (+ recentered), objects/objects.json, live/camera_calib.json."""
     import glob
@@ -485,23 +430,11 @@ def _bundle(voted, out, calib):
             shutil.copy(ov, f"{out}/live/calib_overlay.jpg")
 
 
-@app.function(image=modal.Image.debian_slim(python_version="3.11"))
-def status(call_id: str):
-    """Progress of a spawned train() call. Cheaper from the Mac: modal.Dict.from_name("cis5810-progress")[call_id]."""
-    return progress.get(call_id)
-
-
 @app.local_entrypoint()
-def main(prompts: str, video: str = "", scene: str = "", steps: int = 7000, downscale: int = 2,
-         num_frames: int = 60, rerun_from: str = "", vote_args: str = "", out: str = "~/scenes",
-         tag_size: float = 0.1, calib_window: str = "", gpu: str = ""):
-    data = open(os.path.expanduser(video), "rb").read() if video else None
+def main(video: str, prompts: str, scene: str = "", steps: int = 7000, out: str = "~/scenes"):
     t = time.time()
-    fn = train.with_options(gpu=gpu) if gpu else train
-    r = fn.remote(data, prompts, steps, scene or None, downscale, num_frames, rerun_from or None, vote_args,
-                     tag_size, calib_window)
+    r = train.remote(open(os.path.expanduser(video), "rb").read(), prompts, steps, scene or None)
     dest = os.path.join(os.path.expanduser(out), r["scene"] + ".zip")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     open(dest, "wb").write(r["zip"])
-    print(json.dumps(r["report"], indent=1))
     print(f"wall {time.time() - t:.0f}s -> {dest}")
