@@ -1,6 +1,6 @@
 # frontend
 
-Vite + React + TS. Train and Live tabs, UI only for now.
+Vite + React + TS. Train runs the pipeline through the Mac backend (which calls Modal); Live streams the camera and moves the objects.
 
 ```
 npm install

@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
-import { mockScenes } from '../api'
+import { openLive, type Scene } from '../api'
 
-export default function Live() {
+export default function Live({ scene }: { scene: Scene | null }) {
   const video = useRef<HTMLVideoElement>(null)
+  const live = useRef<ReturnType<typeof openLive> | null>(null)
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [deviceId, setDeviceId] = useState('')
-  const [scene, setScene] = useState(mockScenes[0]?.id ?? '')
   const [tracking, setTracking] = useState(false)
+  const [fps, setFps] = useState(0)
   const [error, setError] = useState('')
 
   const refreshDevices = async () => {
@@ -41,15 +42,33 @@ export default function Live() {
     return () => stream?.getTracks().forEach(t => t.stop())
   }, [deviceId])
 
+  useEffect(() => {
+    if (!tracking) return
+    const canvas = document.createElement('canvas')
+    const conn = openLive(r => setFps(r.fps), () => setTracking(false))
+    live.current = conn
+    let raf = 0
+    const tick = () => {
+      const v = video.current
+      if (v && v.videoWidth && conn.ready()) {
+        canvas.width = v.videoWidth
+        canvas.height = v.videoHeight
+        canvas.getContext('2d')!.drawImage(v, 0, 0)
+        canvas.toBlob(b => b && conn.send(b), 'image/jpeg', 0.8)
+      }
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => {
+      cancelAnimationFrame(raf)
+      conn.close()
+      live.current = null
+    }
+  }, [tracking])
+
   return (
     <div className="live">
       <div className="toolbar">
-        <label>
-          Scene
-          <select value={scene} onChange={e => setScene(e.target.value)}>
-            {mockScenes.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-          </select>
-        </label>
         <label>
           Camera
           <select value={deviceId} onChange={e => setDeviceId(e.target.value)}>
@@ -58,7 +77,7 @@ export default function Live() {
         </label>
         <button className="primary" disabled={tracking || !scene} onClick={() => setTracking(true)}>Start tracking</button>
         <button disabled={!tracking} onClick={() => setTracking(false)}>Stop</button>
-        <span className={`dot ${tracking ? 'on' : ''}`}>{tracking ? 'tracking' : 'idle'}</span>
+        <span className={`dot ${tracking ? 'on' : ''}`}>{tracking ? `${fps.toFixed(1)} fps` : 'idle'}</span>
       </div>
 
       <div className="panes">
@@ -68,7 +87,7 @@ export default function Live() {
         </div>
         <div className="pane placeholder">
           <p>3D splat viewer</p>
-          <p className="muted">{scene || 'no scene'}</p>
+          <p className="muted">{scene ? `background + ${scene.objects.map(o => o.name).join(', ')}` : 'train or upload a scene first'}</p>
         </div>
       </div>
     </div>

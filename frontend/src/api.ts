@@ -1,85 +1,97 @@
+import JSZip from 'jszip'
+
 export const API_BASE = 'http://localhost:8000'
 export const WS_BASE = API_BASE.replace(/^http/, 'ws')
 
-export type JobStatus = 'queued' | 'running' | 'done' | 'failed'
-export type Stage = 'frames' | 'sharpest' | 'colmap' | 'splatfacto' | 'yoloe' | 'mobilesam' | 'voting' | 'dbscan' | 'export'
+export const STAGES = ['frames', 'sharpest', 'colmap', 'splatfacto', 'yoloe', 'mobilesam', 'voting', 'dbscan'] as const
+export type Stage = 'idle' | (typeof STAGES)[number] | 'done'
 
-export interface CreateSceneResponse {
-  scene_id: string
-  job_id: string
-}
-
-export interface Job {
-  id: string
-  scene_id: string
-  status: JobStatus
-  stage: Stage | null
+export interface TrainStatus {
+  stage: Stage
   progress: number
-  error?: string
-}
-
-export interface SceneFile {
-  name: string
-  url: string
-  kind: 'background' | 'object'
-  label?: string
-}
-
-export interface SceneSummary {
-  id: string
-  name: string
-  status: JobStatus
-  created_at: string
-}
-
-export interface Scene extends SceneSummary {
-  prompts: string[]
-  files: SceneFile[]
+  error: string | null
+  objects: string[]
 }
 
 export type Mat4 = number[]
 
-export interface PoseMessage {
+export interface LiveReply {
   frame: number
   poses: Record<string, Mat4>
+  fps: number
 }
 
-async function json<T>(res: Response): Promise<T> {
+export interface SceneObject {
+  name: string
+  ply: Blob
+}
+
+export interface Scene {
+  background: Blob
+  objects: SceneObject[]
+  meta: unknown
+  calib: unknown
+}
+
+async function ok(res: Response) {
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
-  return res.json() as Promise<T>
+  return res
 }
 
-export const api = {
-  createScene(video: File, prompts: string[]) {
-    const body = new FormData()
-    body.append('video', video)
-    body.append('prompts', JSON.stringify(prompts))
-    return fetch(`${API_BASE}/api/scenes`, { method: 'POST', body }).then(json<CreateSceneResponse>)
-  },
-  getJob(id: string) {
-    return fetch(`${API_BASE}/api/jobs/${id}`).then(json<Job>)
-  },
-  listScenes() {
-    return fetch(`${API_BASE}/api/scenes`).then(json<SceneSummary[]>)
-  },
-  getScene(id: string) {
-    return fetch(`${API_BASE}/api/scenes/${id}`).then(json<Scene>)
-  },
-  fileUrl(sceneId: string, name: string) {
-    return `${API_BASE}/api/scenes/${sceneId}/files/${name}`
-  },
-  live(sceneId: string, onPoses: (m: PoseMessage) => void) {
-    const ws = new WebSocket(`${WS_BASE}/api/scenes/${sceneId}/live`)
-    ws.binaryType = 'arraybuffer'
-    ws.onmessage = e => onPoses(JSON.parse(e.data))
-    return {
-      ws,
-      send: (jpeg: Blob) => ws.readyState === WebSocket.OPEN && ws.send(jpeg),
-      close: () => ws.close(),
-    }
-  },
+export function startTrain(video: File, prompts: string[]) {
+  const body = new FormData()
+  body.append('video', video)
+  body.append('prompts', JSON.stringify(prompts))
+  return fetch(`${API_BASE}/api/train`, { method: 'POST', body }).then(ok)
 }
 
-export const mockScenes: SceneSummary[] = [
-  { id: 'demo-desk', name: 'demo-desk', status: 'done', created_at: '2026-12-04T00:00:00Z' },
-]
+export function getTrain(): Promise<TrainStatus> {
+  return fetch(`${API_BASE}/api/train`).then(ok).then(r => r.json())
+}
+
+export function uploadScene(zip: File) {
+  const body = new FormData()
+  body.append('scene', zip)
+  return fetch(`${API_BASE}/api/scene`, { method: 'POST', body }).then(ok)
+}
+
+export function fetchScene(): Promise<Blob> {
+  return fetch(`${API_BASE}/api/scene.zip`).then(ok).then(r => r.blob())
+}
+
+export async function readScene(data: Blob): Promise<Scene> {
+  const zip = await JSZip.loadAsync(data)
+  const json = async (path: string) => {
+    const f = zip.file(path)
+    return f ? JSON.parse(await f.async('string')) : null
+  }
+  const bg = zip.file('background.ply')
+  if (!bg) throw new Error('missing background.ply')
+  return {
+    background: await bg.async('blob'),
+    objects: await Promise.all(
+      zip.file(/^objects\/[^/]+\.ply$/).map(async f => ({ name: f.name.slice(8, -4), ply: await f.async('blob') })),
+    ),
+    meta: await json('objects/objects.json'),
+    calib: await json('live/camera_calib.json'),
+  }
+}
+
+export function openLive(onReply: (r: LiveReply) => void, onClose: () => void) {
+  const ws = new WebSocket(`${WS_BASE}/api/live`)
+  let waiting = false
+  ws.onopen = () => ws.send(JSON.stringify({ type: 'start' }))
+  ws.onmessage = e => {
+    waiting = false
+    onReply(JSON.parse(e.data))
+  }
+  ws.onclose = onClose
+  return {
+    ready: () => ws.readyState === WebSocket.OPEN && !waiting,
+    send(jpeg: Blob) {
+      waiting = true
+      ws.send(jpeg)
+    },
+    close: () => ws.close(),
+  }
+}

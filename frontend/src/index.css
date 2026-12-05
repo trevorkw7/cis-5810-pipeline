@@ -64,3 +64,6 @@ progress { width: 100%; }
 .pane .err { position: absolute; top: 0; }
 .placeholder { display: flex; flex-direction: column; align-items: center; justify-content: center; color: #ccc; background: #222; }
 .placeholder p { margin: 2px; }
+.stages li.past { color: #1a9e4b; }
+.stages li.now { color: var(--accent); font-weight: 600; }
+.field.alt { margin: 20px 0 0; padding-top: 12px; border-top: 1px solid #f0f0f0; }
