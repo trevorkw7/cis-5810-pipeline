@@ -314,11 +314,14 @@ class Tracker:
         if len(ys) < 1000:
             return
         pick = np.random.default_rng(self.nframe).choice(len(ys), 4000)
-        A = np.column_stack([self.f0[ys[pick], xs[pick]], np.ones(4000)]); B = img[ys[pick], xs[pick]]
-        keep = np.ones(4000, bool)
-        for _ in range(3):
-            L = np.linalg.lstsq(A[keep], B[keep], rcond=None)[0]
-            r = np.linalg.norm(A @ L - B, axis=1); keep = r < np.percentile(r, 60)
+        A, B = self.f0[ys[pick], xs[pick]], img[ys[pick], xs[pick]]
+        ok = (A > 0.08).all(1) & (A < 0.97).all(1) & (B < 0.97).all(1)  # skip near-black and clipped pixels
+        if ok.sum() < 500:
+            return
+        g = np.median(B[ok] / A[ok], axis=0)                          # per-channel gain (exposure + white balance);
+        if np.any(g < 0.3) or np.any(g > 3):                           # a plain gain stays well-posed on a uniform table
+            return
+        L = np.vstack([np.diag(g), np.zeros(3)])
         self.L = L if getattr(self, "L", None) is None else 0.5 * self.L + 0.5 * L
         for o in self.objs:
             o["cam_rgb"] = np.clip(np.column_stack([o["cam_rgb0"], np.ones(len(o["cam_rgb0"]))]) @ self.L, 0, 1).astype(np.float32)
