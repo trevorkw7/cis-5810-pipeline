@@ -118,6 +118,9 @@ class Tracker:
                 keep = np.ones(len(xyz), bool)
             idx = rng.choice(np.flatnonzero(keep), min(NUM_POINTS, int(keep.sum())), replace=False)
             P, rgb = xyz[idx], rgb[idx]
+            dist = np.linalg.norm(P - np.median(P, 0), axis=1)          # drop floaters (a clear cup's mask catches far
+            core = dist <= 3 * np.median(dist)                           # splats), or its size covers the whole table
+            P, rgb = P[core], rgb[core]
             lo, hi = np.percentile(P, [2, 98], axis=0)
             rest = np.array(o["rest_pose"], float)
             self.objs.append(dict(id=o["id"], P=P, rgb=rgb, ext=float(np.linalg.norm(hi - lo)), c0=rest[:3, 3].copy(),
@@ -371,8 +374,11 @@ class Tracker:
         out = {}
         for o in self.objs:
             self.zbuf = self._zbuf(o)
-            if first:                                                  # snap the rest pose to the image, then remember its score
+            if first or o["ref"] <= 0:                                 # snap the rest pose to the image, then remember its score
+                # (score 0: mostly hidden or out of the frame at the start; it holds its rest pose until it is seen)
                 th, d, s, c = self._search(o, img, img2, 0.0, np.zeros(2), 0.15, 0.03, np.radians(10), np.radians(5))
+                if s <= 0:
+                    th, d = 0.0, np.zeros(2)
                 o["th"], o["d"], o["ref"], o["cref"], o["s"], o["c"] = th, d, s, c, s, c
             else:
                 kc, cc = (float(v[0, 0]) for v in self._score(o, img, rot_about(self.n, [o["th"]]), o["d"][None]))
@@ -382,14 +388,23 @@ class Tracker:
                         th, d, s, c = self._search(o, img, img2, o["th"], o["d"], 0.3, 0.06, np.radians(15), np.radians(5))
                 else:                                                  # wide search over the table and all headings
                     th, d, s, c = self._wide(o, img, img2)
+                    pc = o.get("cand")
+                    if pc is not None:                                 # keep to last frame's candidate unless clearly worse
+                        r = self._search(o, img, img2, pc[0], pc[1], 0.1, 0.03, np.radians(9), np.radians(3))
+                        if r[2] >= 0.95 * s:
+                            th, d, s, c = r
                 here = kc >= STAY * o["ref"]                           # it still looks like the object where it was
                 small = np.linalg.norm(d - o["d"]) < 0.08 * o["ext"] and abs(th - o["th"]) < np.radians(8)
                 # a candidate that keeps showing up in the same place for CONFIRM frames also counts (a plain object
                 # like the mug has little colour pattern to correlate; a passing arm doesn't stay put)
                 pc = o.get("cand")
-                same = pc is not None and np.linalg.norm(d - pc[1]) < 0.1 * o["ext"] and abs(th - pc[0]) < np.radians(15)
-                o["cand"] = (th, d, pc[2] + 1 if same else 1) if s >= MOVE_K * o["ref"] else None
+                # same place (a lost object's heading is often ambiguous: a bottle looks alike from all sides)
+                same = pc is not None and np.linalg.norm(d - pc[1]) < 0.1 * o["ext"] and (abs(th - pc[0]) < np.radians(15) or o["lost"] >= LOST_AFTER)
+                o["cand"] = (th, d, pc[2] + 1 if same else 1) if s >= ACCEPT * o["ref"] else None
                 strong = s >= MOVE_K * o["ref"] and (c >= MOVE_C * o["cref"] or o["cand"][2] >= CONFIRM)
+                # lost for a while: a moved object rarely matches as well as at rest (new lighting, new side showing),
+                # so a candidate that holds still in a changed place long enough is taken anyway
+                strong |= o["lost"] >= LOST_AFTER and o["cand"] is not None and o["cand"][2] >= CONFIRM
                 # a clear colour pattern match also counts when the light changed (agreement drops, correlation doesn't)
                 strong |= s >= ACCEPT * o["ref"] and c >= PATTERN_C * o["cref"]
                 if (here and small and s >= ACCEPT * o["ref"]) or (strong and (small or not here)):
