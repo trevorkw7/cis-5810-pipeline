@@ -11,6 +11,7 @@ Assumes the calibrated, fixed camera; the first frame shows every object at rest
 TRACK_SCALE x the registered size, so the stream must have the registered aspect ratio (16:9).
 """
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -98,6 +99,7 @@ class Tracker:
         calib = scene["calib"]
         if calib is None:
             raise ValueError("scene has no live/camera_calib.json")
+        self.still = Path(scene["dir"]) / "live/calib_overlay.jpg"          # the calibrated view, to match the live framing
         W, H = calib["image_size_registered"]
         it = calib["intrinsics_registered"]
         self.TW, self.TH = round(W * TRACK_SCALE), round(H * TRACK_SCALE)
@@ -304,6 +306,30 @@ class Tracker:
         # min filter: close the small gaps between splatted points
         return cv2.erode(np.where(np.isinf(zb), 1e9, zb).astype(np.float32), np.ones((3, 3), np.uint8)).astype(float)
 
+    def _match_framing(self, small):
+        """The live stream can be framed differently from the video the camera was calibrated on (the iPhone's
+        Continuity feed is zoomed out about 12% and shifted): match the first live frame to the calibrated still
+        (SIFT, similarity + RANSAC) and fold the difference into the intrinsics. The camera itself must not have moved."""
+        if not self.still.exists():
+            return
+        g = lambda x: cv2.cvtColor(cv2.resize(x, (self.TW, self.TH)), cv2.COLOR_BGR2GRAY)
+        sift = cv2.SIFT_create(4000)
+        k1, d1 = sift.detectAndCompute(g(cv2.imread(str(self.still))), None)
+        k2, d2 = sift.detectAndCompute(g(small), None)
+        if d1 is None or d2 is None or len(k1) < 2 or len(k2) < 2:
+            return
+        mm = [m[0] for m in cv2.BFMatcher().knnMatch(d1, d2, k=2) if len(m) == 2 and m[0].distance < 0.7 * m[1].distance]
+        if len(mm) < 20:
+            return
+        M, inl = cv2.estimateAffinePartial2D(np.float32([k1[m.queryIdx].pt for m in mm]), np.float32([k2[m.trainIdx].pt for m in mm]),
+                                             ransacReprojThreshold=3)
+        if M is None or inl.sum() < 20:
+            return
+        s = float(np.hypot(M[0, 0], M[1, 0]))
+        if 0.7 < s < 1.4:
+            self.K = np.array([[s, 0, M[0, 2]], [0, s, M[1, 2]], [0, 0, 1]]) @ self.K
+        self.framing = dict(scale=round(s, 3), shift=M[:, 2].round(1).tolist(), inliers=int(inl.sum()))
+
     def _fit_color(self, img):
         """Least-squares affine map from splat colours to this camera's colours, from the objects at rest."""
         A, B = [], []
@@ -365,6 +391,7 @@ class Tracker:
         img2 = cv2.resize(img, (self.TW // 2, self.TH // 2), interpolation=cv2.INTER_AREA)
         first = self.color is None
         if first:
+            self._match_framing(small)
             self._fit_color(img)
             self.f0, self.nframe = img, 0
         else:
