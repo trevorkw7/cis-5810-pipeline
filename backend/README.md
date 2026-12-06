@@ -1,9 +1,10 @@
 # backend
 
-Mac server for the web app (`frontend/API.md`). Training runs on Modal; live tracking will run here.
+Mac server for the web app (`frontend/API.md`). Training runs on Modal; live tracking runs here.
 
 ```
-cd backend && python3 -m venv .venv && .venv/bin/pip install modal fastapi "uvicorn[standard]" python-multipart
+cd backend && python3 -m venv .venv && .venv/bin/pip install modal fastapi "uvicorn[standard]" python-multipart \
+    numpy scipy opencv-python plyfile ultralytics    # the last line: live tracking (YOLOE on MPS)
 .venv/bin/modal setup                      # once, stores the token in ~/.modal.toml
 .venv/bin/modal deploy modal_app.py        # after changing modal_app.py or pipeline/
 .venv/bin/uvicorn server:app --host 127.0.0.1 --port 8000
@@ -16,7 +17,11 @@ cd backend && python3 -m venv .venv && .venv/bin/pip install modal fastapi "uvic
   writes `~/scenes/<scene>.zip`.
 - `pipeline/`: `detect_prompts.py`, `splat_mask_voting.py`, `register_camera.py` (run inside Modal).
 - `server.py`: routes in `frontend/API.md`. `current.txt` in `~/scenes` names the current scene, loaded into `server.current` on startup.
-- `tracker.py`: live tracking. Stub; SAM 2 and the pose fit go in `step()`.
+- `tracker.py`: live tracking (Live tab's "Outline fit"): YOLOE finds each object every frame and the splat's outline is
+  fit to its mask. Trial trackers behind the Live tab's selector: `mask_tracker.py`, `kp_live.py` (+`kp_tracker.py`),
+  `rc_tracker.py`. Each Live run is saved under `<scene>/runs/<time>/` (Download run in the tab).
+  `YOLOE_WEIGHTS` points at `yoloe-11s-seg.pt` (default: the name, so ultralytics downloads it).
+- `cutout.py`: after training or a scene upload, moves Gaussians between the objects and the table by height.
 
 Filming: orbit the table, then set the phone on the tripod (the live camera spot) and hold still 3–5 s with
 the AprilTag in view. That still ending gives `live/camera_calib.json` and the metric scale; without one, the last 0.6 s of the video is used (with a warning).

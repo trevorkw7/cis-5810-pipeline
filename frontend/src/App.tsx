@@ -10,10 +10,7 @@ export default function App() {
   const [scene, setScene] = useState<Scene | null | undefined>(undefined) // undefined: still loading
   useEffect(() => {
     // the backend keeps the last trained scene; load it on startup if there is one
-    fetchScene().then(blob => (blob ? readScene(blob) : null)).then(setScene).catch(err => 
-      {console.error('Failed to load scene:', err)
-        setScene(null)
-      })
+    fetchScene().then(readScene).then(setScene).catch(() => setScene(null))
   }, [])
   return (
     <div className="app">

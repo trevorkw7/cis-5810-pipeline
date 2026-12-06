@@ -1,6 +1,6 @@
 import JSZip from 'jszip'
 
-export const API_BASE = 'http://localhost:8000'
+export const API_BASE = import.meta.env.VITE_API_BASE ?? 'http://localhost:8000'
 export const WS_BASE = API_BASE.replace(/^http/, 'ws')
 
 export const STAGES = ['frames', 'sharpest', 'colmap', 'splatfacto', 'yoloe', 'mobilesam', 'voting', 'dbscan'] as const
@@ -20,6 +20,7 @@ export interface LiveReply {
   frame: number
   poses: Record<string, Mat4>
   fps: number
+  run?: string // folder on the server with this run's frames and tracker log
 }
 
 export interface SceneObject {
@@ -60,12 +61,9 @@ export function clearScene() {
   return fetch(`${API_BASE}/api/scene`, { method: 'DELETE' }).then(ok)
 }
 
-export async function fetchScene(): Promise<Blob | null> {
+export function fetchScene(): Promise<Blob> {
   // no-store: the file has Last-Modified, so the browser would otherwise reuse an old scene
-  const res = await fetch(`${API_BASE}/api/scene.zip`, { cache: 'no-store' })
-  if (res.status === 404) return null
-  await ok(res)
-  return res.blob()
+  return fetch(`${API_BASE}/api/scene.zip`, { cache: 'no-store' }).then(ok).then(r => r.blob())
 }
 
 export async function readScene(data: Blob): Promise<Scene> {
@@ -86,8 +84,8 @@ export async function readScene(data: Blob): Promise<Scene> {
   }
 }
 
-export function openLive(onReply: (r: LiveReply) => void, onClose: () => void) {
-  const ws = new WebSocket(`${WS_BASE}/api/live`)
+export function openLive(onReply: (r: LiveReply) => void, onClose: () => void, refine = true, tracker = 'outline', sixdof = false, hold = 0.5) {
+  const ws = new WebSocket(`${WS_BASE}/api/live?refine=${refine ? 1 : 0}&tracker=${tracker}&dof=${sixdof ? 6 : 3}&hold=${hold}`)
   let waiting = false
   ws.onopen = () => ws.send(JSON.stringify({ type: 'start' }))
   ws.onmessage = e => {

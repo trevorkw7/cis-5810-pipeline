@@ -1,14 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
-import { clearScene, openLive, readScene, uploadScene, type Scene } from '../api'
+import { API_BASE, clearScene, openLive, readScene, uploadScene, type Mat4, type Scene } from '../api'
+import SplatView from '../SplatView'
 
 export default function Live({ scene, onScene }: { scene: Scene | null | undefined; onScene: (s: Scene | null) => void }) {
   const video = useRef<HTMLVideoElement>(null)
   const live = useRef<ReturnType<typeof openLive> | null>(null)
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [deviceId, setDeviceId] = useState('')
+  const [clip, setClip] = useState<File | null>(null) // LOCAL TEST: a recorded video instead of the camera
   const [tracking, setTracking] = useState(false)
+  const [refine, setRefine] = useState(true) // off: smoothed detections only
+  const [kind, setKind] = useState('outline') // which tracker (trials, to compare live)
+  const [sixdof, setSixdof] = useState(false) // keypoints: lift and tilt too
+  const [hold, setHold] = useState(0.5) // render and compare: below this silhouette overlap, hold the last pose
   const [fps, setFps] = useState(0)
+  const [run, setRun] = useState('')
   const [error, setError] = useState('')
+  const poses = useRef<Record<string, Mat4>>({})
 
   const clear = () =>
     clearScene()
@@ -45,7 +53,16 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
   }, [])
 
   useEffect(() => {
-    if (!deviceId) return
+    if (!clip || !video.current) return
+    const url = URL.createObjectURL(clip)
+    video.current.srcObject = null
+    video.current.src = url
+    video.current.loop = true
+    return () => URL.revokeObjectURL(url)
+  }, [clip])
+
+  useEffect(() => {
+    if (!deviceId || clip) return
     let stream: MediaStream | undefined
     navigator.mediaDevices
       .getUserMedia({ video: { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } } })
@@ -56,21 +73,37 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
       })
       .catch(e => setError(String(e)))
     return () => stream?.getTracks().forEach(t => t.stop())
-  }, [deviceId])
+  }, [deviceId, clip])
 
   useEffect(() => {
     if (!tracking) return
     const canvas = document.createElement('canvas')
-    const conn = openLive(r => setFps(r.fps), () => setTracking(false))
+    const conn = openLive(
+      r => {
+        poses.current = r.poses
+        setFps(r.fps)
+        setRun(r.run ?? '')
+      },
+      () => setTracking(false),
+      refine,
+      kind,
+      sixdof,
+      hold,
+    )
     live.current = conn
     let raf = 0
+    let encoding = false // toBlob is async: don't queue a second frame before the first is sent
     const tick = () => {
       const v = video.current
-      if (v && v.videoWidth && conn.ready()) {
+      if (v && v.videoWidth && conn.ready() && !encoding) {
+        encoding = true
         canvas.width = v.videoWidth
         canvas.height = v.videoHeight
         canvas.getContext('2d')!.drawImage(v, 0, 0)
-        canvas.toBlob(b => b && conn.send(b), 'image/jpeg', 0.8)
+        canvas.toBlob(b => {
+          encoding = false
+          if (b && conn.ready()) conn.send(b)
+        }, 'image/jpeg', 0.8)
       }
       raf = requestAnimationFrame(tick)
     }
@@ -99,9 +132,41 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
             {devices.map((d, i) => <option key={d.deviceId} value={d.deviceId}>{d.label || `Camera ${i + 1}`}</option>)}
           </select>
         </label>
-        <button className="primary" disabled={tracking} onClick={() => setTracking(true)}>Start tracking</button>
+        <label>
+          or video
+          <input type="file" accept="video/*" disabled={tracking} onChange={e => setClip(e.target.files?.[0] ?? null)} />
+        </label>
+        <label>
+          Tracker
+          <select value={kind} disabled={tracking} onChange={e => setKind(e.target.value)}>
+            <option value="outline">Outline fit</option>
+            <option value="mask">Mask footprint</option>
+            <option value="keypoint">Keypoints</option>
+            <option value="render">Render and compare</option>
+          </select>
+        </label>
+        <label>
+          <input type="checkbox" checked={refine} disabled={tracking} onChange={e => setRefine(e.target.checked)} />
+          Splat refine
+        </label>
+        {kind === 'keypoint' && (
+          <label>
+            <input type="checkbox" checked={sixdof} disabled={tracking} onChange={e => setSixdof(e.target.checked)} />
+            6DoF
+          </label>
+        )}
+        {kind === 'render' && (
+          <label title="Below this overlap between the splat's silhouette and the detector's mask, the twin holds its last pose">
+            Min overlap {hold.toFixed(2)}
+            <input type="range" min={0.1} max={0.8} step={0.05} value={hold} disabled={tracking} onChange={e => setHold(+e.target.value)} />
+          </label>
+        )}
+        <button className="primary" disabled={tracking || !scene} onClick={() => setTracking(true)}>Start tracking</button>
         <button disabled={!tracking} onClick={() => setTracking(false)}>Stop</button>
         <span className={`dot ${tracking ? 'on' : ''}`}>{tracking ? `${fps.toFixed(1)} fps` : 'idle'}</span>
+        {run && !tracking && (
+          <a href={`${API_BASE}/api/runs/${run.split('/').pop()}.zip`} title="frames.mp4, frames.jsonl (tracker decisions per frame), meta.json">Download run</a>
+        )}
       </div>
 
       <div className="panes">
@@ -109,11 +174,13 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
           <video ref={video} autoPlay playsInline muted />
           {error && <p className="err">{error}</p>}
         </div>
-        <div className="Viser 3DGS Viewer">
-          <div style={{ width: '800px', height: '600px', border: '1px solid #ccc' }}>
-            <ViserViewer />
+        {scene ? (
+          <SplatView scene={scene} poses={poses} />
+        ) : (
+          <div className="pane placeholder">
+            <p>3D splat viewer</p>
           </div>
-        </div>
+        )}
       </div>
 
       <div className="grid">
@@ -166,24 +233,4 @@ export default function Live({ scene, onScene }: { scene: Scene | null | undefin
       </div>
     </div>
   )
-}
-
-export function ViserViewer() {
-  const viserUrl = import.meta.env.VITE_VISER_URL || 'http://localhost:8080';
-
-  return (
-    <div style={{ width: '100%', height: '600px' }}>
-      <iframe
-        src={viserUrl}
-        title="Viser 3D Viewer"
-        style={{
-          width: '100%',
-          height: '100%',
-          border: 'none',
-          borderRadius: '8px',
-        }}
-        allow="fullscreen; clipboard-read; clipboard-write"
-      />
-    </div>
-  );
 }

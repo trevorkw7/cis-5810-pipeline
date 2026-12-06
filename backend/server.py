@@ -6,34 +6,30 @@ The Modal token stays in ~/.modal.toml and is only used here. Scenes live in ~/s
 """
 import asyncio
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
-import sys
 import time
+import traceback
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+
+import cv2
+import numpy as np
 from pathlib import Path
 
-try:
-    import modal
-except ImportError:
-    modal = None
-
-import numpy as np
-from fastapi import (
-    FastAPI,
-    File,
-    Form,
-    HTTPException,
-    UploadFile,
-    WebSocket,
-    WebSocketDisconnect,
-)
+import modal
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+
+from cutout import split_by_height
 from tracker import Tracker
+
+TRACK = ThreadPoolExecutor(1)   # the detector runs on the GPU (MPS), which hangs when calls hop between threads
 
 SCENES = Path(os.environ.get("SCENES_DIR", "~/scenes")).expanduser()
 UPLOADS = SCENES / "_uploads"
@@ -57,73 +53,6 @@ job = {"stage": "idle", "progress": 0.0, "error": None, "objects": [], "warnings
        "call_id": None, "started": None, "timings": {}}
 lock = asyncio.Lock()
 
-DEFAULT_POSES_JSON = Path(
-    r"C:\Users\jason\Desktop\MyThings\College\CIS4810\cis-5810-pipeline"
-    r"\pythonviewer\scene\tracking\run_0-90s\poses.json"
-)
-
-DEFAULT_SCENE_DIR = Path(
-    r"C:\Users\jason\Desktop\MyThings\College\CIS4810\cis-5810-pipeline"
-    r"\pythonviewer\scene"
-)
-
-def resolve_scene_dir() -> Path:
-    z = current_zip()
-    if z and z.parent.exists():
-        return z.parent
-    return DEFAULT_SCENE_DIR
-
-VISER_PORT = int(os.environ.get("VISER_PORT", "8080"))
-viser_proc: subprocess.Popen | None = None
-viser_viewer = None
-
-def ensure_viser_started(scene_dir: Path | None = None, poses_path: Path = DEFAULT_POSES_JSON):
-    global viser_proc
-    if viser_proc is not None and viser_proc.poll() is None:
-        return
-
-    target_scene = scene_dir or resolve_scene_dir()
-    script_path = Path(__file__).resolve().with_name("test_viser_replay.py")
-    if not script_path.exists():
-        print(f"[live] test_viser_replay.py not found at {script_path}")
-        return
-
-    cmd = [
-        sys.executable,
-        str(script_path),
-        "--backend",
-        "http://127.0.0.1:8000",
-        "--port",
-        str(VISER_PORT),
-        "--scene",
-        str(target_scene),
-        "--poses",
-        str(poses_path),
-    ]
-    try:
-        viser_proc = subprocess.Popen(cmd)
-    except Exception as exc:
-        print(f"[live] failed to start Viser subprocess: {exc}")
-
-
-def build_tracker_scene(scene_dir: Path | None) -> dict:
-    if not scene_dir or not scene_dir.exists():
-        return {"objects": [], "calib": None}
-    objs_file = scene_dir / "objects" / "objects.json"
-    calib_file = scene_dir / "live" / "camera_calib.json"
-    objs_data = json.loads(objs_file.read_text()) if objs_file.exists() else {"objects": []}
-    calib_data = json.loads(calib_file.read_text()) if calib_file.exists() else None
-    return {
-        "objects": objs_data.get("objects", []),
-        "calib": calib_data,
-    }
-
-
-def poses_4x4_to_wire(poses_4x4: dict[str, np.ndarray]) -> dict[str, list[float]]:
-    return {
-        obj_id: [float(x) for x in np.asarray(T, dtype=np.float64).reshape(16)]
-        for obj_id, T in poses_4x4.items()
-    }
 
 def safe_name(s, default="scene"):
     s = re.sub(r"[^A-Za-z0-9_-]+", "_", s or "").strip("_")[:64]
@@ -249,10 +178,6 @@ async def post_train(video: UploadFile = File(...), prompts: str = Form(...), st
 
 
 async def run_job(path: Path, prompts, name, steps):
-    if modal is None:
-        job.update(error="RuntimeError: modal is not installed; training is disabled until modal is installed")
-        path.unlink(missing_ok=True)
-        return
     async with lock:
         try:
             fn = modal.Function.from_name(APP_NAME, "train")
@@ -279,6 +204,10 @@ async def run_job(path: Path, prompts, name, steps):
             await asyncio.to_thread(safe_extract, zpath, dest)
             zpath.unlink(missing_ok=True)
             (dest / "report.json").write_text(json.dumps(r["report"], indent=2))
+            try:
+                await asyncio.to_thread(split_by_height, dest)
+            except (OSError, KeyError, ValueError):
+                pass                                                   # keep the vote's cut-out
             set_current(name)
             meta = json.loads((dest / "objects" / "objects.json").read_text())
             job.update(stage="done", progress=1.0, objects=[o["id"] for o in meta["objects"]],
@@ -308,6 +237,10 @@ async def post_scene(scene: UploadFile = File(...)):
             raise HTTPException(400, "not a zip file")
         name = safe_name(Path(scene.filename).stem)
         names = await asyncio.to_thread(safe_extract, tmp, SCENES / name)
+        try:
+            await asyncio.to_thread(split_by_height, SCENES / name)
+        except (OSError, KeyError, ValueError):
+            pass                                                       # no calibration yet: keep the vote's cut-out
         set_current(name)
     finally:
         tmp.unlink(missing_ok=True)
@@ -339,47 +272,94 @@ def get_scene():
     return FileResponse(z, media_type="application/zip", filename="scene.zip")
 
 
+@app.get("/api/runs/{name}.zip")
+def get_run(name: str):
+    """One Live run's debug bundle: frames.mp4, frames.jsonl, meta.json, plus the scene's objects.json and calibration."""
+    if current is None or not re.fullmatch(r"[0-9-]+", name) or not (current["dir"] / "runs" / name).is_dir():
+        raise HTTPException(404, "no such run")
+    d = current["dir"]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted((d / "runs" / name).iterdir()):
+            z.write(f, f"run_{name}/{f.name}")
+        for f in ("objects/objects.json", "live/camera_calib.json"):
+            if (d / f).is_file():
+                z.write(d / f, f"run_{name}/scene/{f}")
+    return Response(buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="run_{name}.zip"'})
+
+
 @app.websocket("/api/live")
 async def live(ws: WebSocket):
+    """Protocol in frontend/API.md. Tracking is in tracker.py."""
     await ws.accept()
-    scene_dir = resolve_scene_dir()
-    tracker: Tracker | None = None
-
+    if current is None:
+        await ws.close(1011, "no scene")
+        return
+    loop = asyncio.get_running_loop()
+    kind = ws.query_params.get("tracker", "outline")                  # trial trackers, to compare live
+    if kind == "mask":
+        from mask_tracker import MaskTracker
+        make = lambda: MaskTracker(current, os.environ.get("YOLOE_WEIGHTS", "yoloe-11s-seg.pt"))
+    elif kind == "render":
+        from rc_tracker import RCTracker
+        def make():
+            from ultralytics import YOLOE
+            det = YOLOE(os.environ.get("YOLOE_WEIGHTS", "yoloe-11s-seg.pt"))
+            names = [o["class"].replace("_", " ") for o in current["objects"]] + ["hand"]
+            det.set_classes(names, det.get_text_pe(names))
+            rc = RCTracker(current, det)
+            rc.hold = float(ws.query_params.get("hold", rc.hold))
+            return rc
+    elif kind == "keypoint":
+        from kp_live import KPLive
+        make = lambda: KPLive(current, "6dof" if ws.query_params.get("dof") == "6" else "table")
+    else:
+        kind, make = "outline", lambda: Tracker(current, ws.query_params.get("refine", "1") != "0")
+    tracker = await loop.run_in_executor(TRACK, make)
+    log = (current["dir"] / "poses.json").open("a", buffering=1)
+    # one folder per run, for debugging afterwards: frames as sent, per-frame tracker decisions, settings
+    run = current["dir"] / "runs" / time.strftime("%Y%m%d-%H%M%S")
+    run.mkdir(parents=True, exist_ok=True)
+    dbg, video = (run / "frames.jsonl").open("w", buffering=1), None
+    meta = {"scene": current["dir"].name, "tracker": kind, "refine": getattr(tracker, "refine", None), "mode": getattr(tracker, "mode", None), "hold": getattr(tracker, "hold", None), "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+    (run / "meta.json").write_text(json.dumps(meta, indent=2))
     k, t0 = 0, time.time()
     try:
         while True:
             msg = await ws.receive()
             if msg.get("type") == "websocket.disconnect":
                 break
-
-            if msg.get("text"):
-                try:
-                    data = json.loads(msg["text"])
-                except json.JSONDecodeError:
-                    data = {}
-                if data.get("type") == "start":
-                    scene_dir = resolve_scene_dir()
-                    ensure_viser_started(scene_dir, DEFAULT_POSES_JSON)
-                    tracker = Tracker(build_tracker_scene(scene_dir), DEFAULT_POSES_JSON)
-                continue
-
             if msg.get("bytes") is None:
                 continue
-
-            if tracker is None:
-                scene_dir = resolve_scene_dir()
-                tracker = Tracker(build_tracker_scene(scene_dir), DEFAULT_POSES_JSON)
-
             k += 1
-            poses_4x4 = tracker.step(msg["bytes"])
-
-            if viser_viewer is not None:
-                viser_viewer.update_poses(poses_4x4)
-
-            await ws.send_json({
-                "frame": k,
-                "poses": poses_4x4_to_wire(poses_4x4),
-                "fps": round(k / max(time.time() - t0, 1e-6), 1),
-            })
+            ts = time.time()
+            try:
+                poses = await loop.run_in_executor(TRACK, tracker.step, msg["bytes"])
+            except Exception:
+                (run / "error.txt").write_text(traceback.format_exc())
+                raise
+            reply = {"frame": k, "poses": {i: [x for row in m for x in row] for i, m in poses.items()},
+                     "fps": round(k / max(time.time() - t0, 1e-6), 1), "run": str(run)}
+            log.write(json.dumps(reply | {"t": round(time.time(), 3)}) + "\n")
+            dbg.write(json.dumps({"frame": k, "t": round(ts - t0, 3), "step_ms": round(1000 * (time.time() - ts)),
+                                  **getattr(tracker, "dbg", {}), "poses": reply["poses"]}) + "\n")
+            im = cv2.imdecode(np.frombuffer(msg["bytes"], np.uint8), cv2.IMREAD_COLOR)
+            if im is not None:
+                if video is None:
+                    video = cv2.VideoWriter(str(run / "frames.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 8, im.shape[1::-1])
+                video.write(im)
+            await ws.send_json(reply)
     except WebSocketDisconnect:
         pass
+    finally:
+        log.close(); dbg.close()
+        if video is not None:                                          # mp4v plays green in QuickTime: re-encode as H.264
+            video.release()
+            mp4 = run / "frames.mp4"
+            await asyncio.to_thread(subprocess.run, ["ffmpeg", "-loglevel", "error", "-y", "-i", str(mp4), "-c:v", "libx264",
+                                                     "-pix_fmt", "yuv420p", str(run / "frames_h264.mp4")])
+            if (run / "frames_h264.mp4").exists():
+                (run / "frames_h264.mp4").replace(mp4)
+        meta |= {"frames": k, "seconds": round(time.time() - t0, 1), "fps": round(k / max(time.time() - t0, 1e-6), 1)}
+        (run / "meta.json").write_text(json.dumps(meta, indent=2))
